@@ -66,6 +66,7 @@ def main() -> int:
             stop_evt.set()
 
     threading.Thread(target=_serve, name="easycore-http", daemon=True).start()
+    state.stall_tracker.start()
 
     # 与云端保持专用 app WebSocket 长连接（心跳同步登录态、代发云名单等请求）
     state.cloud_link = CloudLink(state)

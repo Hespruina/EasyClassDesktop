@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from flask import Flask, jsonify, redirect, request
+from flask import Flask, g, jsonify, redirect, request
 
 from easyclass_sdk import cloud, log as log_mod, paths
 
@@ -54,22 +54,104 @@ def _pid_alive(pid) -> bool:
         import ctypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         if not handle:
             return False
         try:
             exit_code = ctypes.c_ulong()
-            if kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(exit_code)):
-                return exit_code.value == 259  # STILL_ACTIVE
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
             return True
         finally:
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
     except Exception:
         return False
+
+
+STALL_LOG_THRESHOLD = 5.0
+LONG_REQUEST_PATHS = {
+    "/api/cloud/forward",
+    "/api/cloud/auth/callback",
+    "/api/user/info",
+    "/api/cloud/session",
+    "/api/user",
+}
+LONG_REQUEST_THRESHOLD = 40.0
+
+
+class RequestStallTracker:
+    """跟踪在途 HTTP 请求，发现接口长时间阻塞时自动导出全线程堆栈，便于定位卡死点。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._inflight = {}
+        self._last_dump = 0.0
+        self._started = False
+
+    def begin(self, req_id, path: str) -> None:
+        with self._lock:
+            self._inflight[req_id] = (path, time.time())
+
+    def end(self, req_id) -> None:
+        with self._lock:
+            self._inflight.pop(req_id, None)
+
+    def stalled(self):
+        now = time.time()
+        result = []
+        with self._lock:
+            items = list(self._inflight.items())
+        for req_id, (path, started) in items:
+            limit = LONG_REQUEST_THRESHOLD if path in LONG_REQUEST_PATHS else STALL_LOG_THRESHOLD
+            age = now - started
+            if age >= limit:
+                result.append((path, age, limit))
+        return result
+
+    def _write_dump(self, stuck) -> None:
+        import faulthandler
+
+        log_path = paths.logs_dir() / "easycore_stall.log"
+        path_str, age, limit = stuck[0]
+        log.error(
+            "检测到本地接口卡顿：%s 已阻塞 %.1fs（阈值 %.0fs，共 %d 个阻塞请求），导出线程堆栈到 %s",
+            path_str, age, limit, len(stuck), log_path,
+        )
+        with open(log_path, "a", encoding="utf-8") as fh:
+            stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            fh.write(f"\n===== {stamp} stalled={stuck} =====\n")
+            faulthandler.dump_traceback(file=fh, all_threads=True)
+            fh.flush()
+
+    def watchdog_loop(self, interval: float = 2.0) -> None:
+        while True:
+            time.sleep(interval)
+            try:
+                stuck = self.stalled()
+                if not stuck:
+                    continue
+                now = time.time()
+                if now - self._last_dump < 10.0:
+                    continue
+                self._last_dump = now
+                self._write_dump(stuck)
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        threading.Thread(target=self.watchdog_loop, name="request-stall-watchdog", daemon=True).start()
 
 
 class LocalCoreState:
@@ -83,7 +165,23 @@ class LocalCoreState:
         self._last_cloud_error = None
         self._cloud_connected = None
         self._prefer_http_next = False
+        self._tools_count = 0
+        self.stall_tracker = RequestStallTracker()
         self._init_db()
+        # 启动时预载内存缓存，供轻量 /health 直接读取（不访问数据库锁）
+        try:
+            cached = self.get_setting("cloud_user_json")
+            if cached:
+                user = json.loads(cached)
+                if isinstance(user, dict):
+                    self._user_cache = (time.time(), user)
+        except Exception:
+            pass
+        try:
+            with self._connect() as conn:
+                self._tools_count = int(conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0])
+        except Exception:
+            self._tools_count = 0
 
     def _connect(self):
         conn = sqlite3.connect(str(self.db_path), timeout=10)
@@ -138,6 +236,19 @@ class LocalCoreState:
     # ---------- 云端 HTTP（连接 5s / 读写 15s 超时） ----------
     def _cloud_base(self) -> str:
         return cloud.active_base() or paths.load_config()["cloud_base"].rstrip("/")
+
+    def _cloud_base_fast(self) -> str:
+        """轻量读取云端地址（不获取云端切换锁，供 /health 等健康探测使用）。"""
+        try:
+            base = cloud.peek_active_base()
+            if base:
+                return base
+        except Exception:
+            pass
+        try:
+            return paths.load_config()["cloud_base"].rstrip("/")
+        except Exception:
+            return ""
 
     def _store_set_cookies(self, cookie_name: str, set_cookies):
         for raw_cookie in set_cookies or []:
@@ -487,37 +598,43 @@ class LocalCoreState:
                 (tool_id, int(port or 0), int(pid or 0), title or tool_id, _now()),
             )
             conn.commit()
+            self._tools_count = int(conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0])
 
     def unregister_tool(self, tool_id: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM tools WHERE tool_id=?", (tool_id,))
             conn.execute("DELETE FROM ports WHERE tool_id=?", (tool_id,))
             conn.commit()
+            self._tools_count = int(conn.execute("SELECT COUNT(*) FROM tools").fetchone()[0])
 
     def list_tools(self):
+        # 进程存活检查放到锁外执行，避免单个 PID 检查异常时长时间占住全局锁阻塞其他接口
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM tools ORDER BY tool_id").fetchall()
-            result = []
-            stale = []
-            for row in rows:
-                alive = _pid_alive(row["pid"])
-                if not alive:
-                    stale.append(row["tool_id"])
-                result.append(
-                    {
-                        "tool_id": row["tool_id"],
-                        "title": row["title"],
-                        "port": row["port"],
-                        "pid": row["pid"],
-                        "updated_at": row["updated_at"],
-                        "alive": alive,
-                    }
-                )
-            for tool_id in stale:
-                conn.execute("DELETE FROM tools WHERE tool_id=?", (tool_id,))
-            if stale:
+        result = []
+        stale = []
+        for row in rows:
+            alive = _pid_alive(row["pid"])
+            if not alive:
+                stale.append(row["tool_id"])
+            result.append(
+                {
+                    "tool_id": row["tool_id"],
+                    "title": row["title"],
+                    "port": row["port"],
+                    "pid": row["pid"],
+                    "updated_at": row["updated_at"],
+                    "alive": alive,
+                }
+            )
+        if stale:
+            with self._lock, self._connect() as conn:
+                for tool_id in stale:
+                    conn.execute("DELETE FROM tools WHERE tool_id=?", (tool_id,))
                 conn.commit()
-            return [r for r in result if r["alive"]]
+        alive_tools = [r for r in result if r["alive"]]
+        self._tools_count = len(alive_tools)
+        return alive_tools
 
 
 def create_app(state: LocalCoreState) -> Flask:
@@ -528,6 +645,26 @@ def create_app(state: LocalCoreState) -> Flask:
     except Exception:
         pass
     log_mod.install_flask_action_logger(app, "easycore")
+
+    tracker = state.stall_tracker
+
+    @app.before_request
+    def _stall_begin():
+        try:
+            rid = id(request._get_current_object())
+            g._stall_req_id = rid
+            tracker.begin(rid, request.path)
+        except Exception:
+            pass
+
+    @app.teardown_request
+    def _stall_end(_exc=None):
+        try:
+            rid = g.pop("_stall_req_id", None)
+            if rid is not None:
+                tracker.end(rid)
+        except Exception:
+            pass
 
     @app.after_request
     def _no_cache(resp):
@@ -552,8 +689,10 @@ def create_app(state: LocalCoreState) -> Flask:
 
     @app.route("/health")
     def health():
-        user = state._fallback_user()
+        # 健康探测必须极轻量：只读内存缓存/普通属性，不获取 state._lock、不访问数据库、不碰云端切换锁
         link = state.cloud_link
+        cached_user = state._user_cache[1] if isinstance(state._user_cache, tuple) else None
+        user = cached_user if isinstance(cached_user, dict) else GUEST_USER
         return jsonify(
             {
                 "status": "ok",
@@ -562,8 +701,8 @@ def create_app(state: LocalCoreState) -> Flask:
                 "version": APP_VERSION,
                 "port": state.port,
                 "pid": os.getpid(),
-                "tools": len(state.list_tools()),
-                "cloud_base": state._cloud_base(),
+                "tools": int(state._tools_count or 0),
+                "cloud_base": state._cloud_base_fast(),
                 "logged_in": not bool(user.get("is_guest", True)),
                 "cloud_connected": state._cloud_connected,
                 "cloud_link_connected": bool(link and link.connected),

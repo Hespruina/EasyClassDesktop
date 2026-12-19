@@ -103,6 +103,17 @@ class CloudFailover:
         ordered = self.ordered_bases()
         return ordered[0] if ordered else ""
 
+    def peek_active_base(self) -> str:
+        """不加锁读取当前活跃云端地址（供健康检查等轻量路径使用）。"""
+        base = self._active
+        if base:
+            return base
+        try:
+            bases = self.bases()
+        except Exception:
+            return ""
+        return bases[0] if bases else ""
+
     def is_primary(self, base: str) -> bool:
         bases = self.bases()
         return bool(bases) and str(base or "").rstrip("/") == bases[0]
@@ -285,6 +296,10 @@ def ordered_bases():
 
 def active_base():
     return _manager.active_base()
+
+
+def peek_active_base() -> str:
+    return _manager.peek_active_base()
 
 
 def primary_base() -> str:
