@@ -113,11 +113,11 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install nuitka ordered-set zstandard flask flask-sock requests websockets pywebview PySide6
-          # 本地数据核复用了云端 EasyCore 的业务模块，需要其运行依赖
-          $req = "EasyCore/requirements.txt"
-          if (-not (Test-Path $req)) { $req = "_upstream/EasyClass/EasyCore/requirements.txt" }
-          python -m pip install -r $req
+          python -m pip install nuitka ordered-set zstandard "flask>=3.0" flask-sock "simple-websocket>=1.0" requests websockets pywebview PySide6
+          # 本地数据核只复用 EasyCore 的业务蓝图模块，按 Python 3.13 / Windows 预编译 wheel
+          # 精确安装所需依赖（不整份安装云端 EasyCore requirements：其中 greenlet==3.0.1
+          # 不支持 Python 3.13，会迫使 pip 回溯到旧版 gevent 源码包并在 Cython 阶段失败）。
+          python -m pip install "gevent>=24.10.2" "greenlet>=3.1.1" "pypinyin>=0.50" "PyYAML>=6.0.2" "zhdate" "tzdata" "numpy>=1.26" "Pillow>=10.0" "onnxruntime>=1.20"
 
       - name: Validate Python syntax
         working-directory: EasyClassDesktop
