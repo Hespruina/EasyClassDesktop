@@ -1572,7 +1572,11 @@ def create_app(state: LocalCoreState) -> Flask:
             return (f"读取管理控制台页面失败: {exc}", 500)
         inject = '<script>window.__EASYCORE_DESKTOP_CONSOLE__=true;</script>\n<script src="/console-adapter.js"></script>'
         if "/console-adapter.js" not in html:
-            if "</body>" in html:
+            # 适配脚本需在控制台主脚本（页面底部内联脚本）之前加载，
+            # 才能拦截首屏（?tab=xxx 直达）发出的 fetch 请求并标记本地/云端来源。
+            if "</head>" in html:
+                html = html.replace("</head>", inject + "\n</head>", 1)
+            elif "</body>" in html:
                 html = html.replace("</body>", inject + "\n</body>", 1)
             else:
                 html += "\n" + inject
