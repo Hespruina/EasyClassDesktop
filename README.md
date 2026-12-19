@@ -32,7 +32,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 - **WebView2 多窗口托管**：所有应用界面运行在独立的原生 WebView 窗口中，由 `EasyClassWebview` 统一持有、恢复与会话鉴权；支持窗口持久化重放、LRU 淘汰、登录 / 账号 / 本地名单 / 前缀等模态子窗口。
 - **统一账号**：桌面端不保存本地密码，账号来自云端 EasyCore。`EasyCore` 本地服务托管云端会话 Cookie，通过专用 WebSocket 长连接与云端同步登录态，支持 SSO 跳转、子用户登录、设备码登录与退出登录。
 - **本地 / 云端双数据源**：工具列表同时展示本地与云端项目并带来源标签；云端不可用时自动降级为仅本地数据；打开不同来源的项目时，前端适配层自动把 API 与 WebSocket 指向对应来源。
-- **本地数据核**：复用云端 EasyCore 的业务蓝图与 SQLite 模型，在独立进程、独立数据目录中以内置单用户模式运行，提供本地名单 / 计票 / 任务 / 积分 / 座位表 / 小组包 / 易字数识别与历史，无需登录、离线可用。
+- **本地数据核**：由 EasyClassDesktop 自行实现的独立本地数据服务（不依赖云端 EasyCore 业务代码），以单个 SQLite 文件存储，提供本地名单 / 计票 / 任务 / 积分 / 座位表 / 小组包 / 易字数 ONNX 识别与历史，无需登录、离线可用。
 - **云端主备自动切换**：主地址（阿里云）连接失败、超时、返回网关异常或明显慢于备用地址时自动切换备用地址（Cloudflare），冷却后自动探测切回；支持并发对冲请求（hedged request）。
 - **原生桌面能力**：系统托盘（应用快捷入口、FloDot 子菜单、退出）、Windows 通知、文件 / 文件夹选择对话框、悬浮窗；工具页面通过能力桥按需申请 `notify` / `fileDialog` / `account` / `window` / `localLists` 能力。
 - **易点 FloDot**：可自定义的常驻悬浮球，支持拖拽、左右贴边半隐藏、多屏跟随、展开菜单网格、按钮快捷操作与展示窗模板（文字 / 图片 / SVG / 随机前缀播报、字体导入、渐变背景等），与常驻进程 `EasyClassWidgets` 一体运行。
@@ -81,7 +81,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 | 窗口服务 | `src/webview_service/` | 维护 WebView2 主消息循环与全部子窗口；管理工具会话令牌、期望窗口重放、能力桥、模态父窗口禁用、登录 / 账号 / 本地名单 / 前缀模态窗口 |
 | 原生组件 | `src/widgets_service/` | 系统托盘菜单、Windows 通知、文件 / 文件夹对话框、简易悬浮窗；`flodot/` 子包为 FloDot 配置模型、控制器、悬浮球与展示窗渲染 |
 | 本地 EasyCore | `src/easycore_local/` | 账号与云端网关：`service.py`（路由与状态）、`cloud_link.py`（云端 app WebSocket）、`localdata.py`（本地数据核进程管理与转发）、`local_lists.py`（旧版本地名单存储与 TXT/Excel 导出）、`prefix_cache.py`（前缀缓存）、`console_bridge.py`（管理控制台本地 / 云端聚合）、`randamer_relay.py`（遥控 WS 中继），`web/` 下为账户页、本地名单页、前缀页与控制台适配脚本 |
-| 本地数据核 | `src/localdata_core/` | `EasyCore.exe --local-data-core` 真实入口：复用上游 `EasyCore/app` 的业务蓝图（counter / tasks / score / seats / lists / groups / textcounter），在 `data/local_data` 中以单用户（`user_id=1`）运行 |
+| 本地数据核 | `src/localdata_core/` | `EasyCore.exe --local-data-core` 真实入口：桌面端自研独立实现（`store.py` 单文件 SQLite、`lists_api.py` / `counter_api.py` / `tasks_api.py` / `score_api.py` / `seats_api.py` / `groups_api.py` / `textcounter_api.py`、`text_engine.py` ONNX 推理、`sync.py` 名单联动、`realtime.py` WS 广播），数据保存在 `data/local_data/easyclass_local.db` |
 | 包管理器 | `src/packagemanager/` | 安装、卸载、分发源测试；输出 JSON Lines 进度事件供 Launcher 转发 |
 | 易点名 | `src/randamer_app/` | 易点名桌面壳：标准库 `ThreadingHTTPServer`，静态资源托管、广告拦截式透明代理、`/api/local-music/*` 本地背景音乐管理、适配脚本注入 |
 | 易点名后端 | `src/randamer_backend/` | 常驻应用后端：`shortcuts.list` / `rosters.list` / `shortcut.execute`，实现「立即随机点名」（保护池持久化、随机前缀） |
@@ -163,9 +163,10 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 
 #### 4. 本地数据核
 
-- 由本地 EasyCore 按需拉起（`/api/localdata/ensure` 或首次 `/api/localdata/forward`），入口为 `EasyCore.exe --local-data-core`，与云端 EasyCore 共享同一个可执行文件与 `--daemon` 分发。
-- 启动顺序固定：`gevent.monkey.patch_all()` → 设置 `EASYCORE_*` 环境变量（数据目录 `data/local_data`、关闭限流、放宽名单上限）→ 建表 → 写入本地单用户（`id=1`, `username=local`）→ 注册业务蓝图 → 预热易字数 ONNX 模型 → gevent WSGIServer。
-- 仅注册本地模式需要的蓝图：`counter`、`tasks`、`score`、`seats`、`lists`、`groups`、`textcounter`，路径与云端 API 保持一致；所有 `/api/*` 响应禁止缓存。
+- 由本地 EasyCore 按需拉起（`/api/localdata/ensure` 或首次 `/api/localdata/forward`），入口为 `EasyCore.exe --local-data-core`，与云端 EasyCore 共享同一个可执行文件（按 `--local-data-core` 分发到 `src/localdata_core`）。
+- 本地数据核是桌面端自研的独立实现（不导入服务器 `app` 包）：初始化 `<data-dir>/easyclass_local.db`（单文件 SQLite）→ 预热易字数 ONNX 模型 → 启动多线程 Werkzeug HTTP/WS 服务（Flask + flask-sock）→ 写 `runtime/localdata.json`。
+- 提供名单 / 易计票 / 易任务 / 易积分 / 易排座 / 小组 / 易字数七类 API 与 WebSocket（`/api/{counter,tasks,score,seat-charts}/ws`），路径与云端 API 契约保持一致，所有 `/api/*` 响应禁止缓存。
+- 名单内容变更时（`POST /api/lists/<id>/items`、合并、删除）自动联动绑定方：计票票数与任务进度按姓名保留，积分表按名单对齐学生，座位表 / 小组包随名单合并或删除。
 - 旧版 `easycore_local` 本地名单接口（`/api/local-lists*`）由 `localdata.py` 适配到本地数据核的 `/api/lists`，并兼容迁移旧版 `local_lists` 表数据；仍支持 TXT / Excel 导出。
 - 前端可选「本地 / 云端」数据源偏好，按应用或全局保存于本地 EasyCore 设置表（`/api/app-prefs/<app_id>`）。
 
@@ -214,7 +215,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 | `runtime/` | 各服务运行时文件、锁文件、窗口持久化描述、云端活跃状态 |
 | `logs/` | 轮转日志（`<service>.log`，单文件 2MB，保留 3 份） |
 | `data/webview_profile/` | WebView2 用户数据目录（Cookie、缓存、本地存储） |
-| `data/local_data/` | 本地数据核的数据目录（`config.yml`、SQLite 数据库等） |
+| `data/local_data/` | 本地数据核的数据目录（`easyclass_local.db` 单文件 SQLite） |
 | `data/flodot/` | FloDot 配置 `config.json` 与资产 `assets/`（图片、字体、背景音乐等） |
 | `data/randamer/music/` | 易点名用户上传的本地背景音乐（`idle` 待机、`draw` 点名两段）与 `library.json` |
 | `data/randamer_backend/state.json` | 易点名后端保护池等状态 |
@@ -256,9 +257,9 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 | `EASYCLASS_HUMAN_TEST` | 人工测试模式：启用 HTTP 动作日志、跳过快捷方式等真机副作用 |
 | `EASYCLASS_HUMAN_ACTION_LOG` | 人工测试动作日志文件路径（JSONL） |
 | `EASYCLASS_TEST_PID_FILE` / `EASYCLASS_TEST_STDIO_LOG_DIR` | 人工测试：记录派生进程 PID 与各服务标准输出日志 |
-| `EASYCORE_UPSTREAM_DIR` | 本地数据核：上游 `EasyCore` 源码目录（源码直跑） |
+| `EASYCORE_UPSTREAM_DIR` | 兼容保留（本地数据核为自研实现，不再加载上游 `app` 源码） |
 | `EASYCORE_MODELS_DIR` | 本地数据核：模型目录（易字数 `textcounter/model.onnx`） |
-| `EASYCORE_LOCAL_MODE` / `EASYCORE_DATA_DIR` / `EASYCORE_CONFIG` 等 | 本地数据核内部使用，由启动方自动设置 |
+| `EASYCORE_LOCAL_MODE` 等 | 旧版兼容环境变量，本地数据核不再读取 |
 
 ---
 
@@ -317,7 +318,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 ```
 <workspace>/
 ├── EasyClassDesktop/      # 本仓库
-├── EasyCore/              # 上游 EasyCore：app/（本地数据核复用的蓝图）、public/console.html、models/textcounter/
+├── EasyCore/              # 上游 EasyCore：public/console.html（控制台页面）、models/textcounter/model.onnx（易字数模型）
 ├── randamer/              # 易点名前端静态资源
 ├── easycounter/           # 易计票前端（+ 图标）
 ├── easytasks/             # 易任务前端
@@ -327,7 +328,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 └── assets/                # EasyCounter 静态资源
 ```
 
-缺少上游目录时：`Tool app` 无法找到静态资源，本地数据核缺少 `app` 蓝图，管理控制台缺少 `console.html`。CI 通过检出上游仓库并移动对应目录来准备这些同级源码。
+缺少上游目录时：`Tool app` 无法找到静态资源，管理控制台缺少 `console.html`，构建 EasyCore 会因缺少模型或控制台页面而失败。CI 通过检出上游仓库并移动对应目录来准备这些同级源码。
 
 ### 安装依赖
 
@@ -335,11 +336,11 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 python -m pip install --upgrade pip
 # 运行时与打包（与 CI 一致）
 python -m pip install nuitka ordered-set zstandard "flask>=3.0" flask-sock "simple-websocket>=1.0" requests websockets pywebview PySide6
-# 本地数据核复用的上游 EasyCore 业务蓝图所需依赖（按 Python 3.13 / Windows 预编译 wheel）
+# 本地数据核（自研实现）与本地 EasyCore 所需依赖（按 Python 3.13 / Windows 预编译 wheel）
 python -m pip install "gevent>=24.10.2" "greenlet>=3.1.1" "pypinyin>=0.50" "PyYAML>=6.0.2" "zhdate" "tzdata" "numpy>=1.26" "Pillow>=10.0" "onnxruntime>=1.20"
 ```
 
-> 不要整份安装上游 `EasyCore/requirements.txt`：其中 `greenlet==3.0.1` 不支持 Python 3.13，会触发旧版 gevent 源码编译失败。易字数模型 `model.onnx` 需放在 `../EasyCore/models/textcounter/`（CI 从 Hugging Face 下载）。
+> 不要整份安装上游 `EasyCore/requirements.txt`：其中 `greenlet==3.0.1` 不支持 Python 3.13，会触发旧版 gevent 源码编译失败。易字数模型 `model.onnx` 需放在 `../EasyCore/models/textcounter/`（CI 从 Hugging Face 下载）；本地数据核不再依赖上游 `app` 源码。
 
 ### 源码直跑
 
@@ -353,7 +354,7 @@ python D:\Dev\EasyClass\EasyClassDesktop\packaging\entries\EasyClassLauncher.py
 
 - `EASYCLASS_SOURCE_ROOT` 生效后，`paths.service_command` 找不到已安装的 exe 时会改用 `python packaging/entries/<Name>.py`；启动已安装应用时也会回退到对应入口脚本。
 - 如需使用独立的数据 / 运行时目录，设置 `EASYCLASS_DATA_DIR`（及可选 `EASYCLASS_INSTALL_DIR`）。
-- 本地数据核在源码模式下通过 `EASYCORE_UPSTREAM_DIR` 或同级 `../EasyCore` 找到上游 `app` 包与模型目录。
+- 本地数据核在源码模式下通过 `--models-dir`、`EASYCORE_MODELS_DIR` 或同级 `../EasyCore/models` 找到易字数模型目录（不再需要上游 `app` 包）。
 
 ### 人工测试
 
@@ -396,7 +397,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
 
 | 目标 | 源码模块 | 说明 |
 | --- | --- | --- |
-| `EasyCore` | `easycore_local` | 同时作为本地数据核入口（`--local-data-core`）；附带 `web/`、`models/`、上游 `console.html` |
+| `EasyCore` | `easycore_local` + `localdata_core` | 同时作为本地数据核入口（`--local-data-core`）；附带 `web/`、`models/`、上游 `console.html` |
 | `EasyClassLauncher` | `launcher` | 附带 `web/` |
 | `EasyClassWebview` | `webview_service` | |
 | `EasyClassWidgets` | `widgets_service` | 启用 PySide6 插件 |

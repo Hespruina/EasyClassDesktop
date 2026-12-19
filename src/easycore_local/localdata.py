@@ -1,7 +1,7 @@
 """本地数据核（localdata_core）进程管理、HTTP 转发与本地名单适配。
 
-本地数据核复用云端 EasyCore 的业务蓝图/服务/SQLite 模型，在独立进程里以
-单用户本地模式运行；本模块负责按需拉起它、健康检查、HTTP 请求转发，
+本地数据核（src/localdata_core）是桌面端自研的独立本地数据服务，在独立进程里以
+单用户模式运行；本模块负责按需拉起它、健康检查、HTTP 请求转发，
 并把旧的 easycore_local 本地名单接口适配到本地数据核的 /api/lists。
 """
 import json
