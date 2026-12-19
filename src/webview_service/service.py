@@ -316,6 +316,7 @@ class ManagedWindow:
         self.modal_reload = bool(modal_reload)
         self.modal_close_js = modal_close_js
         self._modal_released = False
+        self.maximized = bool((descriptor or {}).get("maximized", False))
 
 
 class ToolConnection:
@@ -955,14 +956,46 @@ class WebviewService:
                 entry.last_used = time.time()
             return entry
 
+    @staticmethod
+    def _window_is_maximized(entry) -> bool:
+        """判断窗口当前是否处于最大化状态（Windows 下查询原生窗口，失败时回退记录值）。"""
+        if entry is None:
+            return False
+        try:
+            if os.name == "nt":
+                native = getattr(entry.window, "native", None)
+                if native is not None:
+                    import ctypes
+
+                    hwnd = native.Handle.ToInt32()
+                    user32 = ctypes.windll.user32
+                    if user32.IsZoomed(hwnd):
+                        return True
+                    if user32.IsIconic(hwnd) and getattr(entry, "maximized", False):
+                        return True
+                    return False
+        except Exception:
+            pass
+        return bool(getattr(entry, "maximized", False))
+
     def focus_window(self, tool_id, window_id):
         entry = self._touch_window(tool_id, window_id)
         if not entry:
             raise ipc.IpcError("窗口不存在")
+        # restore() 会把最大化的窗口降为普通窗口；聚焦前记录最大化状态，恢复后补回最大化
+        was_maximized = self._window_is_maximized(entry)
         try:
             entry.window.restore()
         except Exception:
             pass
+        if was_maximized:
+            try:
+                entry.window.maximize()
+            except Exception:
+                pass
+            entry.maximized = True
+        else:
+            entry.maximized = False
         try:
             entry.window.show()
         except Exception:
@@ -978,14 +1011,12 @@ class WebviewService:
             win.minimize()
         elif action == "maximize":
             win.maximize()
+            entry.maximized = True
         elif action == "restore":
             win.restore()
+            entry.maximized = False
         elif action == "focus":
-            try:
-                win.restore()
-            except Exception:
-                pass
-            win.show()
+            return self.focus_window(tool_id, window_id)
         elif action == "close":
             self._destroy_window(tool_id, window_id, reason="api", notify=True)
         else:

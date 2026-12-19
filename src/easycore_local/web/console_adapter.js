@@ -799,6 +799,58 @@
     });
   }
 
+  // 桌面端“打开”动作：直接唤起对应桌面应用，当前控制台窗口留在原页面不跳转
+  function openDesktopTool(appId, query) {
+    if (!rawFetch) return;
+    rawFetch('/api/apps/open', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app_id: appId, query: query })
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: res.ok, data: data };
+      });
+    }).then(function (r) {
+      if (!r.ok || !r.data || !r.data.ok) {
+        var msg = (r.data && r.data.error) || '无法打开应用';
+        if (typeof window.showCustomAlert === 'function') window.showCustomAlert(msg);
+        else console.error(msg);
+      }
+    }).catch(function (err) {
+      var msg = String(err && err.message ? err.message : err);
+      if (typeof window.showCustomAlert === 'function') window.showCustomAlert(msg);
+      else console.error(msg);
+    });
+  }
+
+  // 控制台里各工具的“打开/编辑/排座”按钮原本会 window.location.href 跳到交接页，
+  // 导致控制台窗口被替换（看起来像窗口消失）；这里改为调用桌面启动接口并保留控制台。
+  var OPEN_HANDLERS = [
+    { re: /handleOpenScore\(\s*['"]?(\d+)/, appId: 'EasyScore', idKey: 'score_id', extra: '' },
+    { re: /handleOpenCounterTask\(\s*['"]?(\d+)/, appId: 'EasyCounter', idKey: 'task_id', extra: '' },
+    { re: /handleOpenTeachTask\(\s*['"]?(\d+)/, appId: 'EasyTasks', idKey: 'task_id', extra: '' },
+    { re: /handleEditSeatChart\(\s*['"]?(\d+)/, appId: 'EasySeats', idKey: 'cloud_seats_id', extra: 'mode=edit_cloud_seats_set&' },
+    { re: /handleArrangeSeatChart\(\s*['"]?(\d+)/, appId: 'EasySeats', idKey: 'cloud_seats_id', extra: '' }
+  ];
+
+  function tryInterceptOpenClick(e, attr) {
+    for (var i = 0; i < OPEN_HANDLERS.length; i++) {
+      var cfg = OPEN_HANDLERS[i];
+      var m = attr.match(cfg.re);
+      if (!m) continue;
+      var id = m[1];
+      var src = sourceOfId(id);
+      var query = cfg.extra + cfg.idKey + '=' + encodeURIComponent(id) + '&source=' + src;
+      if (e && e.preventDefault) e.preventDefault();
+      if (e && e.stopPropagation) e.stopPropagation();
+      if (e && e.stopImmediatePropagation) e.stopImmediatePropagation();
+      openDesktopTool(cfg.appId, query);
+      return true;
+    }
+    return false;
+  }
+
   // 捕获阶段兜底：从卡片 inline onclick 提前识别当前操作对象来源
   function installClickCapture() {
     document.addEventListener('click', function (e) {
@@ -806,6 +858,7 @@
         var el = e.target && e.target.closest ? e.target.closest('[onclick]') : null;
         if (!el) return;
         var attr = el.getAttribute('onclick') || '';
+        if (tryInterceptOpenClick(e, attr)) return;
         var m;
         m = attr.match(/handleEditScore\(\s*(\d+)/);
         if (m) editSources.score = sourceOfId(m[1]);
