@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import ipc, paths
+from . import ipc, lifecycle, paths
 
 log = logging.getLogger("easyclass_sdk.process")
 _STILL_ACTIVE = 259
@@ -88,7 +88,7 @@ def service_alive(name: str, timeout: float = 1.0) -> bool:
     if pid and not _pid_alive(pid):
         return False
     try:
-        if name == "easycore":
+        if name in ("easycore", "localdata"):
             data = http_get_json(f"http://127.0.0.1:{info['port']}/health", timeout=timeout)
             return bool(data.get("ok") or data.get("status") == "ok")
         res = ipc.rpc_call(info["port"], "ping", {}, timeout=timeout)
@@ -262,6 +262,8 @@ def ensure_service(name: str, timeout: float = 30.0) -> dict:
     spec = paths.SERVICE_SPECS.get(name)
     if not spec:
         raise ValueError(f"未知服务: {name}")
+    if lifecycle.is_shutting_down():
+        raise RuntimeError(f"EasyClass 正在退出，已阻止拉起服务: {name}")
 
     with _ensure_guard(name, deadline):
         # 拿到锁后再次确认，可能已被其他并发请求拉起恢复
@@ -269,6 +271,8 @@ def ensure_service(name: str, timeout: float = 30.0) -> dict:
             info = paths.read_runtime(name)
             if info:
                 return info
+        if lifecycle.is_shutting_down():
+            raise RuntimeError(f"EasyClass 正在退出，已阻止拉起服务: {name}")
 
         info = paths.read_runtime(name)
         pid = int(info.get("pid") or 0) if info else 0

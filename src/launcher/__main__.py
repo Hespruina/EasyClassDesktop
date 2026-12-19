@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 
-from easyclass_sdk import ipc, log as log_mod, paths, process
+from easyclass_sdk import ipc, lifecycle, log as log_mod, paths, process
 from launcher.service import LauncherService
 
 log = logging.getLogger("launcher")
@@ -38,6 +38,8 @@ def main(argv=None) -> int:
             time.sleep(0.3)
         return 0
 
+    # 新会话启动：清理上一次退出可能残留的退出意图标记
+    lifecycle.clear_shutdown()
     service = LauncherService(app_root() / "web")
     try:
         service.start(show_ui=not args.daemon)

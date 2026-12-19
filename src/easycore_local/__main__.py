@@ -10,7 +10,7 @@ from pathlib import Path
 from werkzeug.serving import make_server
 
 from easyclass_sdk import __version__, log as log_mod
-from easyclass_sdk import paths, process
+from easyclass_sdk import paths, process, supervision
 from easycore_local.cloud_link import CloudLink
 from easycore_local import localdata
 from easycore_local.randamer_relay import RandamerRelay
@@ -69,6 +69,8 @@ def main() -> int:
 
     threading.Thread(target=_serve, name="easycore-http", daemon=True).start()
     state.stall_tracker.start()
+    # 对等互监：EasyCore 参与核心进程互保，并负责按需常驻的本地数据核
+    supervision.start_watchdog("easycore", ensurers={"localdata": lambda: localdata.ensure()})
 
     # 与云端保持专用 app WebSocket 长连接（心跳同步登录态、代发云名单等请求）
     state.cloud_link = CloudLink(state)
@@ -81,6 +83,10 @@ def main() -> int:
     while not stop_evt.wait(0.5):
         pass
 
+    try:
+        supervision.stop_all()
+    except Exception:
+        pass
     try:
         if state.randamer_relay is not None:
             state.randamer_relay.stop()

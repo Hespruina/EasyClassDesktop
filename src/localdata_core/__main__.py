@@ -208,7 +208,7 @@ def main(argv=None) -> int:
 
         server = WSGIServer(("127.0.0.1", int(args.port or 0)), app, log=None, error_log=None)
         server.start()
-        port = int(server.server_address[1])
+        port = int(getattr(server, "server_port", None) or server.address[1])
         log.info("本地数据核监听 127.0.0.1:%s（数据目录 %s）", port, args.data_dir)
         if sdk_paths is not None:
             sdk_paths.write_runtime(

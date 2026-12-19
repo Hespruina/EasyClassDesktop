@@ -15,7 +15,18 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 from werkzeug.serving import make_server
 
-from easyclass_sdk import __version__, cloud, easycore, ipc, log as log_mod, paths, process, widgets
+from easyclass_sdk import (
+    __version__,
+    cloud,
+    easycore,
+    ipc,
+    lifecycle,
+    log as log_mod,
+    paths,
+    process,
+    supervision,
+    widgets,
+)
 from easyclass_sdk.webview_client import WebviewSession
 from easyclass_sdk.ws_hub import WsHub
 
@@ -89,6 +100,7 @@ class LauncherService:
         self._boot_services()
         self._ensure_http()
         self._ensure_ipc()
+        supervision.start_watchdog("launcher")
         threading.Thread(target=self._watch_apps_loop, name="launcher-watch-apps", daemon=True).start()
         threading.Thread(target=self._watch_account_loop, name="launcher-watch-account", daemon=True).start()
         self._webview_session = WebviewSession(
@@ -879,6 +891,7 @@ class LauncherService:
             return
         if process.pid_alive(pid):
             process.kill_pid(pid)
+            process.wait_pid_exit(pid, 2.0)
 
     def _shutdown(self):
         log.info("收到退出指令，正在关闭 EasyClass 桌面服务…")
@@ -886,6 +899,12 @@ class LauncherService:
             if self._shutting_down:
                 return
             self._shutting_down = True
+        # 先写入全局退出意图并停止本进程互监，防止清理过程中被其他核心进程或自身巡检拉起
+        lifecycle.request_shutdown("launcher shutdown")
+        try:
+            supervision.stop_all()
+        except Exception:
+            pass
         self._stop.set()
         try:
             if self._webview_session:
@@ -961,6 +980,8 @@ class LauncherService:
                     paths.runtime_file(name).unlink(missing_ok=True)
             except Exception:
                 pass
+        # 所有核心进程已结束，清理退出意图，避免影响用户下一次启动
+        lifecycle.clear_shutdown()
         os._exit(0)
 
     def wait(self):

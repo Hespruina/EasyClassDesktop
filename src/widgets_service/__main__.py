@@ -15,7 +15,7 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QSystemTrayIcon
 
-from easyclass_sdk import ipc, launcher, log as log_mod, paths, process
+from easyclass_sdk import ipc, launcher, lifecycle, log as log_mod, paths, process, supervision
 
 log = logging.getLogger("widgets_service")
 
@@ -208,6 +208,11 @@ class WidgetsApp:
             except Exception as exc:  # noqa: BLE001
                 log.warning("通知 Launcher 退出失败，执行本地兜底清理: %s", exc)
                 try:
+                    lifecycle.request_shutdown("tray fallback quit")
+                    supervision.stop_all()
+                except Exception:
+                    pass
+                try:
                     process.kill_processes_in_dir(paths.apps_dir())
                 except Exception:
                     pass
@@ -314,10 +319,15 @@ def main() -> int:
         },
     )
     log.info("EasyClassWidgets IPC 监听 127.0.0.1:%s", server.port)
+    supervision.start_watchdog("widgets")
 
     try:
         return widgets.run()
     finally:
+        try:
+            supervision.stop_all()
+        except Exception:
+            pass
         server.shutdown()
         info = paths.read_runtime("widgets")
         if info and info.get("pid") == os.getpid():
