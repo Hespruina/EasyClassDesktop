@@ -52,6 +52,26 @@ ECLOUD_ROOT = ROOT.parent / "EasyCore"
 RANDAMER_SRC = ROOT.parent / "randamer"
 MANIFEST_PATH = ROOT / "tools" / "randamer" / "ec-package.json"
 
+# 本地数据核（EasyCore.exe --local-data-core）复用上游 EasyCore/app 下的业务蓝图。
+# 上游 app 目录没有 __init__.py（PEP 420 命名空间包），Nuitka 在部分构建环境中不会把
+# 函数内的 `from app import ...` 解析并纳入编译结果，运行时会 ModuleNotFoundError。
+# 这里显式列出 localdata_core 直接导入的模块，其传递依赖由 Nuitka 继续跟进打包。
+EASYCORE_LOCALDATA_APP_MODULES = [
+    "app.errors",
+    "app.extensions",
+    "app.paths",
+    "app.db.seats_db",
+    "app.db.sqlite_gate",
+    "app.blueprints.counter",
+    "app.blueprints.groups",
+    "app.blueprints.lists",
+    "app.blueprints.score",
+    "app.blueprints.seats",
+    "app.blueprints.tasks",
+    "app.blueprints.textcounter",
+    "app.services.textcounter",
+]
+
 APPS = {
     "EasyCore": {
         "entry": "EasyCore.py",
@@ -67,6 +87,7 @@ APPS = {
             "--include-package=onnxruntime",
             "--include-package-data=onnxruntime",
             "--include-package-data=pypinyin",
+            *[f"--include-module={_mod}" for _mod in EASYCORE_LOCALDATA_APP_MODULES],
         ],
     },
     "EasyClassLauncher": {
@@ -174,8 +195,27 @@ def run(cmd, cwd=None, env=None):
         raise SystemExit(f"命令失败（{proc.returncode}）: {cmd[0]}")
 
 
+def _validate_easycore_sources():
+    """构建 EasyCore 前确认上游资源齐全，避免静默产出缺蓝图/模型/控制台的发布包。"""
+    upstream = ROOT.parent / "EasyCore"
+    missing = []
+    if not (upstream / "app").is_dir():
+        missing.append(f"{upstream / 'app'}（本地数据核复用的上游业务蓝图）")
+    if not (upstream / "models" / "textcounter" / "model.onnx").is_file():
+        missing.append(f"{upstream / 'models' / 'textcounter' / 'model.onnx'}（易字数本地识别模型）")
+    if not (upstream / "public" / "console.html").is_file():
+        missing.append(f"{upstream / 'public' / 'console.html'}（管理控制台页面）")
+    if missing:
+        raise SystemExit(
+            "构建 EasyCore 缺少上游 EasyClass 资源（请先准备同级 ../EasyCore 目录）:\n  - "
+            + "\n  - ".join(missing)
+        )
+
+
 def build_app(name: str):
     spec = APPS[name]
+    if name == "EasyCore":
+        _validate_easycore_sources()
     # 自动构建默认关 LTO（链接快）；手动触发可经 NUITKA_LTO=yes 开启（产物更小）。
     lto = os.environ.get("NUITKA_LTO", "no").strip() or "no"
     cmd = [

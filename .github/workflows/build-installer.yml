@@ -1,25 +1,79 @@
 name: Build Installer
 
 on:
+  # push 自动构建：默认分支上检测到版本号（src/easyclass_sdk/__init__.py 的 __version__）
+  # 相对 push 前发生变化时，与手动触发效果一致——开启 LTO 优化并发布 GitHub Release。
   push:
   workflow_dispatch:
 
 concurrency:
   # 手动发布与 push 构建分开分组：push 不会取消正在进行的发布。
+  # 默认分支的 push 可能触发版本发布，不取消进行中的运行，避免紧随其后的 push
+  # 把正在进行的发布构建取消掉；其它分支仍自动取消旧运行。
   group: build-installer-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
 permissions:
   contents: read
 
 jobs:
+  meta:
+    name: Resolve version & release mode
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - name: Checkout EasyClassDesktop
+        uses: actions/checkout@v4
+        with:
+          path: EasyClassDesktop
+          fetch-depth: 0
+
+      - name: Detect version change
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' EasyClassDesktop/src/easyclass_sdk/__init__.py | head -n 1 | tr -d '\r')"
+          if [ -z "$version" ]; then
+            echo "无法从 src/easyclass_sdk/__init__.py 读取 __version__" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+          event="${{ github.event_name }}"
+          default_branch="${{ github.event.repository.default_branch }}"
+          release="false"
+          if [ "$event" = "workflow_dispatch" ]; then
+            release="true"
+            echo "手动触发：开启 LTO 优化并发布 Release（v${version}）"
+          elif [ "${{ github.ref }}" = "refs/heads/${default_branch}" ]; then
+            before="${{ github.event.before }}"
+            old_version=""
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] \
+              && git -C EasyClassDesktop cat-file -e "${before}^{commit}" 2>/dev/null; then
+              old_version="$(git -C EasyClassDesktop show "${before}:src/easyclass_sdk/__init__.py" 2>/dev/null | sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' | head -n 1 | tr -d '\r' || true)"
+            fi
+            if [ -n "$old_version" ] && [ "$old_version" != "$version" ]; then
+              release="true"
+              echo "检测到版本号变更（${old_version} → ${version}）：开启 LTO 优化并发布 Release"
+            else
+              echo "版本号未变更（${version}）：普通构建，不开 LTO、不发布 Release"
+            fi
+          else
+            echo "非默认分支 push：普通构建，不开 LTO、不发布 Release"
+          fi
+          echo "release=${release}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.app }}
+    needs: meta
     runs-on: windows-latest
     env:
-      # push 自动构建关 LTO（链接快）；手动 workflow_dispatch 开 LTO（产物更小）。
-      # 该值也进入下方 source hash，确保两种模式的产物缓存互不串用。
-      NUITKA_LTO: ${{ github.event_name == 'workflow_dispatch' && 'yes' || 'no' }}
+      # 手动触发，或 push 检测到版本号变更时开启 LTO（产物更小）并与手动发布同等处理；
+      # 普通 push 关 LTO（链接快）。该值进入下方 source hash，确保两种模式的产物缓存互不串用。
+      NUITKA_LTO: ${{ needs.meta.outputs.release == 'true' && 'yes' || 'no' }}
     strategy:
       fail-fast: false
       max-parallel: 6
@@ -362,9 +416,9 @@ jobs:
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: assemble
-    # 仅手动触发 workflow_dispatch 时自动发布 Release。
-    if: github.event_name == 'workflow_dispatch'
+    needs: [meta, assemble]
+    # 手动触发，或 push 检测到版本号变更（默认分支）时自动发布 Release。
+    if: needs.meta.outputs.release == 'true'
     permissions:
       contents: write
 
@@ -393,7 +447,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' src/easyclass_sdk/__init__.py | head -n 1 | tr -d '\r')"
+          version="${{ needs.meta.outputs.version }}"
           if [ -z "$version" ]; then
             echo "无法从 src/easyclass_sdk/__init__.py 读取 __version__" >&2
             exit 1
