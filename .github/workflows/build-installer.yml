@@ -15,6 +15,10 @@ jobs:
   build:
     name: Build ${{ matrix.app }}
     runs-on: windows-latest
+    env:
+      # push 自动构建关 LTO（链接快）；手动 workflow_dispatch 开 LTO（产物更小）。
+      # 该值也进入下方 source hash，确保两种模式的产物缓存互不串用。
+      NUITKA_LTO: ${{ github.event_name == 'workflow_dispatch' && 'yes' || 'no' }}
     strategy:
       fail-fast: false
       max-parallel: 6
@@ -104,6 +108,8 @@ jobs:
               ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
             $parts += ($randamer -join '')
           }
+          # LTO 开关纳入 hash：手动构建的 LTO=yes 产物不会覆盖自动构建的 LTO=no 缓存。
+          $parts += "lto=$env:NUITKA_LTO"
           $combined = $parts -join "`n"
           $sha = [System.Security.Cryptography.SHA256]::Create()
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($combined)

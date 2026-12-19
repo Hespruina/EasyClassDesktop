@@ -6,6 +6,7 @@
   python packaging/build.py --only EasyCore,EasyClassLauncher
   python packaging/build.py --skip-build    # 仅组装安装目录 / 包 / 安装器
   NUITKA_JOBS=4 python packaging/build.py   # 显式指定 C 编译并行数（CI 用）
+  NUITKA_LTO=yes python packaging/build.py  # 覆盖默认，开启链接时优化
 
 编译缓存：MSVC 下 Nuitka 使用内联 clcache 缓存 C 编译产物，缓存目录由
 CLCACHE_DIR 环境变量控制（Nuitka 没有 --cache-dir 参数）。本脚本默认指向
@@ -101,6 +102,8 @@ def run(cmd, cwd=None, env=None):
 
 def build_app(name: str):
     spec = APPS[name]
+    # 自动构建默认关 LTO（链接快）；手动触发可经 NUITKA_LTO=yes 开启（产物更小）。
+    lto = os.environ.get("NUITKA_LTO", "no").strip() or "no"
     cmd = [
         sys.executable,
         "-m",
@@ -109,7 +112,7 @@ def build_app(name: str):
         "--msvc=latest",
         "--assume-yes-for-downloads",
         f"--output-dir={BUILD_DIR}",
-        "--lto=no",
+        f"--lto={lto}",
         "--windows-console-mode=" + spec.get("console", "disable"),
         f"--windows-icon-from-ico={spec['icon']}",
     ]
