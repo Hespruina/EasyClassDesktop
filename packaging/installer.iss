@@ -1,6 +1,10 @@
 ; EasyClass课易 安装脚本（Inno Setup 7）
+; 版本号唯一来源：src/easyclass_sdk/__init__.py 的 __version__，
+; 由 packaging/build.py 通过 /DMyAppVersion=<版本> 注入。
+#ifndef MyAppVersion
+  #error 未定义 MyAppVersion，请通过 python packaging/build.py 构建安装包
+#endif
 #define MyAppName "EasyClass课易"
-#define MyAppVersion "0.0.1"
 #define MyAppPublisher "EasyClass"
 #define MyAppExeName "EasyClassLauncher\EasyClassLauncher.exe"
 #define MyAppId "{{8E4B6F2A-5C3D-4A1E-9F60-7B2C1D9E4A55}"

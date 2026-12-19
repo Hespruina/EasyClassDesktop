@@ -14,6 +14,7 @@ build/clcache，CI 可覆盖为 actions/cache 的目录以复用编译中间产�
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -316,10 +317,21 @@ def build_randamer_package():
     return build_tool_package("Randamer")
 
 
+def app_version() -> str:
+    """读取唯一版本来源 src/easyclass_sdk/__init__.py 的 __version__。"""
+    version_file = SRC / "easyclass_sdk" / "__init__.py"
+    text = version_file.read_text(encoding="utf-8")
+    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
+    if not match:
+        raise SystemExit(f"无法从 {version_file} 读取 __version__")
+    return match.group(1)
+
+
 def build_installer():
     if not ISCC.exists():
         raise SystemExit(f"未找到 Inno Setup 编译器: {ISCC}")
-    run([str(ISCC), str(ROOT / "packaging" / "installer.iss")])
+    version = app_version()
+    run([str(ISCC), f"/DMyAppVersion={version}", str(ROOT / "packaging" / "installer.iss")])
     outputs = sorted(DIST.glob("EasyClassDesktop-Setup-*.exe"))
     if outputs:
         print("安装包:", outputs[-1])

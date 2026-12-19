@@ -23,12 +23,12 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory
 
-from easyclass_sdk import cloud, log as log_mod, paths
+from easyclass_sdk import __version__, cloud, log as log_mod, paths
 from easyclass_sdk.ws_hub import WsHub
 from easycore_local import console_bridge, local_lists, localdata
 
 log = logging.getLogger("easycore_local")
-APP_VERSION = "0.0.1"
+APP_VERSION = __version__
 CLOUD_CONNECT_TIMEOUT = 5.0
 CLOUD_TIMEOUT = 15.0
 

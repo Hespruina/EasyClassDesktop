@@ -15,14 +15,14 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 from werkzeug.serving import make_server
 
-from easyclass_sdk import cloud, easycore, ipc, log as log_mod, paths, process, widgets
+from easyclass_sdk import __version__, cloud, easycore, ipc, log as log_mod, paths, process, widgets
 from easyclass_sdk.webview_client import WebviewSession
 from easyclass_sdk.ws_hub import WsHub
 
 log = logging.getLogger("launcher")
 
 LAUNCHER_TOOL_ID = "EasyClassLauncher"
-LAUNCHER_VERSION = "0.0.1"
+LAUNCHER_VERSION = __version__
 
 
 def _scan_installed():

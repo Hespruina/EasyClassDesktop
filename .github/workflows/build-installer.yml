@@ -382,9 +382,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^#define MyAppVersion "\([^"]*\)".*/\1/p' packaging/installer.iss | head -n 1 | tr -d '\r')"
+          version="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' src/easyclass_sdk/__init__.py | head -n 1 | tr -d '\r')"
           if [ -z "$version" ]; then
-            echo "无法从 packaging/installer.iss 读取 MyAppVersion" >&2
+            echo "无法从 src/easyclass_sdk/__init__.py 读取 __version__" >&2
             exit 1
           fi
           tag="v${version}"

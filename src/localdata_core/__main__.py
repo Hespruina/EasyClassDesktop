@@ -178,7 +178,9 @@ def main(argv=None) -> int:
     _prepare_dirs(args)
     _add_upstream_to_path()
 
+    sdk_version = ""
     try:
+        from easyclass_sdk import __version__ as sdk_version
         from easyclass_sdk import paths as sdk_paths
         from easyclass_sdk import process as sdk_process
 
@@ -217,7 +219,7 @@ def main(argv=None) -> int:
                     "url": f"http://127.0.0.1:{port}",
                     "data_dir": str(Path(args.data_dir).resolve()),
                     "started_at": time.time(),
-                    "version": "0.0.1",
+                    "version": sdk_version,
                 },
             )
         while True:

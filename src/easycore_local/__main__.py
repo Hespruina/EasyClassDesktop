@@ -9,7 +9,7 @@ from pathlib import Path
 
 from werkzeug.serving import make_server
 
-from easyclass_sdk import log as log_mod
+from easyclass_sdk import __version__, log as log_mod
 from easyclass_sdk import paths, process
 from easycore_local.cloud_link import CloudLink
 from easycore_local import localdata
@@ -42,7 +42,7 @@ def main() -> int:
             "pid": os.getpid(),
             "port": state.port,
             "started_at": time.time(),
-            "version": "0.0.1",
+            "version": __version__,
             "url": f"http://127.0.0.1:{state.port}",
         },
     )
