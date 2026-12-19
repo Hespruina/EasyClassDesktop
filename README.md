@@ -176,6 +176,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 - Launcher 同一时刻只允许一个安装任务，启动 `EasyClassPackageManager <mode> --package-id <id> --install-root <apps_dir>`（安装时附带 `--catalog-url`），逐行解析其 stdout JSON 事件（`progress` / `done` / `error`）并广播；取消任务会结束 PackageManager 并清理暂存目录与回滚点。
 - 安装器（`packagemanager/installer.py`）：
   - 解析目录并读取包元数据（含 `distributions` 分发源列表）；
+  - 内置最高优先级 WebDAV 分发源：`https://drive.zhrhello.top/dav/<包ID>/package.zip`（Basic Auth，用户名 / 密码均为 `EasyClassDownloads`），始终先于 metadata 声明的分发源尝试，失败后自动回退云端等其它分发源；
   - 探测各上游可用性、Range 支持与速度，多源 / 多线程（4 线程，≥1MB 才启用）分片下载，按顺序 fallback；
   - 校验大小与 SHA-256，校验 zip 内 `ec-package.json` 的 `id` 与安全路径；
   - 解压到 `apps/.staging-<id>-<pid>`，按清单差异写入，再整体替换为 `apps/<id>`（旧目录保留为 `.old-<id>-<pid>` 后清理）；
@@ -295,7 +296,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 | `builtin` | 否 | `true` 表示随安装包预置的内置应用（不可卸载、不参与云端安装） |
 | `min_core_version` | 否 | 要求的最低桌面核心版本 |
 
-构建时 `packaging/build.py` 会在包目录额外生成 `metadata.json`：在清单基础上追加 `icon` / `logo` / `filename` / `sha256` / `size` 与 `distributions` 分发源列表（云端 `/api/packages/<id>/download`，并可合并 `tools/<name>/distributions.json` 中的额外 HTTP(S) / WebDAV 源）。
+构建时 `packaging/build.py` 会在包目录额外生成 `metadata.json`：在清单基础上追加 `icon` / `logo` / `filename` / `sha256` / `size` 与 `distributions` 分发源列表（云端 `/api/packages/<id>/download`，并可合并 `tools/<name>/distributions.json` 中的额外 HTTP(S) / WebDAV 源）。桌面端安装器还会在 `distributions` 之前固定插入内置 WebDAV 分发源（`https://drive.zhrhello.top/dav/<id>/package.zip`，Basic Auth 用户名 / 密码均为 `EasyClassDownloads`），作为最高优先级下载方式。
 
 ---
 

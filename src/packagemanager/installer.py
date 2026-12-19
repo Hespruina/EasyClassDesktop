@@ -4,6 +4,8 @@
 - cloud：云端包目录提供的下载地址（相对路径基于 cloud_base 解析，主备云端可同时作为上游）
 - http/https：任意 HTTP(S) 外链
 - webdav：WebDAV 文件地址（可选 username/password，使用 Basic Auth GET）
+客户端内置最高优先级的 WebDAV 源（BUILTIN_WEBDAV_*，按 <base>/<package_id>/package.zip 访问），
+始终排在 metadata distributions 之前，失败后回退到其它分发源。
 下载流程：
 1. 对每个上游分别探测可用性、分片能力与下载速度；
 2. 若主备源均支持 Range，则同时将两个源作为上游分片并发下载，速度快的源自动承担更多分片；
@@ -40,6 +42,10 @@ MULTI_THREAD_MIN_BYTES = 1024 * 1024  # 1MB 以上才启用多线程
 MIN_CHUNK_BYTES = 128 * 1024
 MAX_CHUNK_BYTES = 1024 * 1024
 START_MENU_GROUP = "EasyClass课易"
+# 内置 WebDAV 分发源（最高优先级）：<BUILTIN_WEBDAV_BASE>/<package_id>/package.zip
+BUILTIN_WEBDAV_BASE = "https://drive.zhrhello.top/dav"
+BUILTIN_WEBDAV_USERNAME = "EasyClassDownloads"
+BUILTIN_WEBDAV_PASSWORD = "EasyClassDownloads"
 
 
 def emit(event: str, **data):
@@ -311,9 +317,11 @@ def _label_for_base(base: str) -> str:
     return "云源"
 
 
-def _build_upstreams(meta: dict, catalog_url: str, raw_url: str):
+def _build_upstreams(meta: dict, catalog_url: str, raw_url: str, dist: dict = None):
     if raw_url.startswith("http://") or raw_url.startswith("https://"):
-        return [{"base": "", "url": raw_url, "label": "分发源"}]
+        dist_type = str((dist or {}).get("type") or "").strip().lower()
+        label = "WebDAV" if dist_type == "webdav" else "分发源"
+        return [{"base": "", "url": raw_url, "label": label}]
     base = str(meta.get("_catalog_base") or _catalog_base(catalog_url)).rstrip("/")
     bases = [b.rstrip("/") for b in cloud.bases()]
     if base in bases:
@@ -641,20 +649,46 @@ def _verify_download(dest: Path, expected_size: int, expected_sha: str):
             raise RuntimeError("sha256 校验失败")
 
 
-def test_download_sources(package_id: str, catalog_url: str = ""):
-    """分别测试每个下载源的可用性、分片支持与速度，返回探测结果列表。"""
-    meta = resolve_package(catalog_url, package_id)
+def _builtin_webdav_distribution(meta: dict, package_id: str):
+    base = BUILTIN_WEBDAV_BASE.rstrip("/")
+    pkg_id = str(meta.get("id") or package_id or "").strip()
+    if not base or not pkg_id:
+        return None
+    return {
+        "type": "webdav",
+        "url": f"{base}/{urllib.parse.quote(pkg_id, safe='')}/package.zip",
+        "username": BUILTIN_WEBDAV_USERNAME,
+        "password": BUILTIN_WEBDAV_PASSWORD,
+    }
+
+
+def _resolve_distributions(meta: dict, package_id: str) -> list:
+    """返回按尝试顺序排列的分发源列表：内置 WebDAV 源始终最高优先级。"""
     distributions = meta.get("distributions")
     if not isinstance(distributions, list) or not distributions:
         distributions = [{"type": "cloud", "url": meta.get("download_url") or ""}]
+    distributions = [d for d in distributions if isinstance(d, dict)]
+    builtin = _builtin_webdav_distribution(meta, package_id)
+    if not builtin:
+        return distributions
+    builtin_url = builtin["url"].rstrip("/")
+    rest = [
+        d for d in distributions
+        if str(d.get("url") or "").strip().rstrip("/") != builtin_url
+    ]
+    return [builtin] + rest
+
+
+def test_download_sources(package_id: str, catalog_url: str = ""):
+    """分别测试每个下载源的可用性、分片支持与速度，返回探测结果列表。"""
+    meta = resolve_package(catalog_url, package_id)
+    distributions = _resolve_distributions(meta, package_id)
     all_results = []
     for idx, dist in enumerate(distributions):
-        if not isinstance(dist, dict):
-            continue
         raw_url = str(dist.get("url") or meta.get("download_url") or "").strip()
         if not raw_url:
             continue
-        upstreams = _build_upstreams(meta, catalog_url, raw_url)
+        upstreams = _build_upstreams(meta, catalog_url, raw_url, dist)
         results = _probe_upstreams(upstreams, dist)
         for item in results:
             host = urllib.parse.urlsplit(item["url"]).hostname or ""
@@ -677,10 +711,8 @@ def test_download_sources(package_id: str, catalog_url: str = ""):
 
 
 def download_package(meta: dict, catalog_url: str, package_id: str):
-    """按 metadata distributions 顺序尝试下载（含分别源测试、二源同时上游与 fallback），并校验 sha256/size。"""
-    distributions = meta.get("distributions")
-    if not isinstance(distributions, list) or not distributions:
-        distributions = [{"type": "cloud", "url": meta.get("download_url") or ""}]
+    """按分发源顺序尝试下载（内置 WebDAV 最高优先级，其后为 metadata distributions），并校验 sha256/size。"""
+    distributions = _resolve_distributions(meta, package_id)
     default_sha = str(meta.get("sha256") or "").lower()
     default_size = int(meta.get("size") or 0)
     tmp_dir = Path(tempfile.gettempdir()) / "EasyClassPackageManager"
@@ -689,12 +721,10 @@ def download_package(meta: dict, catalog_url: str, package_id: str):
     _CURRENT_STAGE["base"] = 5
     _CURRENT_STAGE["span"] = 65
     for idx, dist in enumerate(distributions):
-        if not isinstance(dist, dict):
-            continue
         raw_url = str(dist.get("url") or meta.get("download_url") or "").strip()
         if not raw_url:
             continue
-        upstreams = _build_upstreams(meta, catalog_url, raw_url)
+        upstreams = _build_upstreams(meta, catalog_url, raw_url, dist)
         if not upstreams:
             continue
         expected_sha = str(dist.get("sha256") or default_sha or "").lower()
