@@ -1,11 +1,11 @@
 name: Build Installer
 
 on:
-  pull_request:
+  push:
   workflow_dispatch:
 
 concurrency:
-  group: build-installer-${{ github.event.pull_request.number || github.ref }}
+  group: build-installer-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -68,12 +68,42 @@ jobs:
 
       - name: Build installer
         working-directory: EasyClassDesktop
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: python packaging/build.py
+
+      - name: Pack Randamer packages
+        shell: pwsh
+        run: |
+          $source = "EasyClassDesktop/dist/packages"
+          if (-not (Test-Path $source)) {
+            throw "未找到 packages 目录: $source"
+          }
+          $items = Get-ChildItem -Path $source -Force
+          if (-not $items) {
+            throw "packages 目录为空: $source"
+          }
+          $dest = "EasyClassDesktop/dist/packages.zip"
+          if (Test-Path $dest) { Remove-Item $dest -Force }
+          Compress-Archive -Path (Join-Path $source "*") -DestinationPath $dest -CompressionLevel Optimal
+          if (-not (Test-Path $dest)) {
+            throw "生成 packages.zip 失败"
+          }
+          Write-Host "已生成 packages.zip: $((Get-Item $dest).Length) bytes"
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: EasyClassDesktop-Setup-${{ github.sha }}
           path: EasyClassDesktop/dist/EasyClassDesktop-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ github.sha }}
+          path: EasyClassDesktop/dist/packages.zip
           if-no-files-found: error
           retention-days: 14

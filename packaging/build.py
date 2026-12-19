@@ -220,7 +220,16 @@ def build_installer():
         raise SystemExit("未找到安装包输出")
 
 
+def _reconfigure_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv=None):
+    _reconfigure_stdio()
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", default="")
     parser.add_argument("--skip-build", action="store_true")
