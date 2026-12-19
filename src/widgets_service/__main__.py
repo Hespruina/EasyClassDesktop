@@ -1,0 +1,233 @@
+"""EasyClassWidgets：常驻原生窗口服务（PySide6）。
+
+职责：系统托盘、悬浮窗、通知、文件对话框。通过本地 TCP JSON-Lines IPC 暴露能力。
+"""
+import logging
+import os
+import queue
+import sys
+import time
+import threading
+
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QSystemTrayIcon
+
+from easyclass_sdk import ipc, launcher, log as log_mod, paths, process
+
+log = logging.getLogger("widgets_service")
+
+
+class Task:
+    def __init__(self, method, params):
+        self.method = method
+        self.params = params or {}
+        self.event = threading.Event()
+        self.result = None
+        self.error = None
+
+
+def _load_icon() -> QIcon:
+    icon_path = paths.resources_dir() / "logo.ico"
+    if icon_path.exists():
+        icon = QIcon(str(icon_path))
+        if not icon.isNull():
+            return icon
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor("#45f3ff"))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(4, 4, 56, 56, 12, 12)
+    p.setPen(QColor("#062329"))
+    font = QFont("Microsoft YaHei", 22, QFont.Bold)
+    p.setFont(font)
+    p.drawText(pm.rect(), Qt.AlignCenter, "易")
+    p.end()
+    return QIcon(pm)
+
+
+class FloatingWindow(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setStyleSheet(
+            "background: rgba(22,29,36,0.94); color: #e7edf3; border: 1px solid #45f3ff;"
+            "border-radius: 8px; padding: 10px 16px; font-family: 'Microsoft YaHei'; font-size: 13px;"
+        )
+        self.setText("EasyClass 运行中")
+        self.adjustSize()
+        self._drag_pos = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+
+
+class WidgetsApp:
+    def __init__(self):
+        self.app = QApplication(sys.argv[:1])
+        self.app.setApplicationName("EasyClassWidgets")
+        self.app.setQuitOnLastWindowClosed(False)
+        self.icon = _load_icon()
+        self.app.setWindowIcon(self.icon)
+
+        self.tasks = queue.Queue()
+        self.floating = FloatingWindow()
+
+        self.tray = QSystemTrayIcon(self.icon, self.app)
+        self.tray.setToolTip("EasyClass 课易")
+        menu = QMenu()
+        self.act_open = QAction("打开课易", menu)
+        self.act_open.triggered.connect(lambda: self._call_launcher_async("launcher.show"))
+        self.act_account = QAction("账户中心", menu)
+        self.act_account.triggered.connect(lambda: self._call_launcher_async("easycore.open"))
+        self.act_quit = QAction("退出 EasyClass", menu)
+        self.act_quit.triggered.connect(self._quit_all)
+        menu.addAction(self.act_open)
+        menu.addAction(self.act_account)
+        menu.addSeparator()
+        menu.addAction(self.act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+        self.timer = QTimer()
+        self.timer.timeout.connect(self._drain_tasks)
+        self.timer.start(25)
+
+    def _call_launcher_async(self, method):
+        def _work():
+            try:
+                launcher.call(method, {}, timeout=30.0)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("托盘调用 Launcher 失败(%s): %s", method, exc)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._call_launcher_async("launcher.show")
+
+    def _quit_all(self):
+        try:
+            launcher.call("shutdown", {}, timeout=5.0)
+        except Exception:
+            pass
+        QTimer.singleShot(250, self.app.quit)
+
+    def _drain_tasks(self):
+        for _ in range(20):
+            try:
+                task = self.tasks.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                task.result = self._execute(task.method, task.params)
+            except Exception as exc:  # noqa: BLE001
+                task.error = f"{type(exc).__name__}: {exc}"
+            finally:
+                task.event.set()
+
+    def _execute(self, method, params):
+        if method == "notify":
+            title = str(params.get("title") or "EasyClass")
+            message = str(params.get("message") or "")
+            self.tray.showMessage(title, message, QSystemTrayIcon.Information, int(params.get("duration_ms") or 5000))
+            return {"ok": True}
+        if method == "open_file_dialog":
+            title = str(params.get("title") or "选择文件")
+            directory = str(params.get("directory") or "")
+            filters = str(params.get("filters") or "所有文件 (*.*)")
+            path, _ = QFileDialog.getOpenFileName(None, title, directory, filters)
+            return {"ok": True, "path": path or None}
+        if method == "open_folder_dialog":
+            title = str(params.get("title") or "选择文件夹")
+            directory = str(params.get("directory") or "")
+            path = QFileDialog.getExistingDirectory(None, title, directory)
+            return {"ok": True, "path": path or None}
+        if method == "floating.show":
+            text = str(params.get("text") or "EasyClass 运行中")
+            self.floating.setText(text)
+            self.floating.adjustSize()
+            x = params.get("x")
+            y = params.get("y")
+            if x is not None and y is not None:
+                self.floating.move(int(x), int(y))
+            else:
+                screen = self.app.primaryScreen().availableGeometry()
+                self.floating.move(screen.right() - self.floating.width() - 24, screen.bottom() - self.floating.height() - 24)
+            self.floating.show()
+            self.floating.raise_()
+            return {"ok": True}
+        if method == "floating.hide":
+            self.floating.hide()
+            return {"ok": True}
+        if method == "quit":
+            QTimer.singleShot(200, self.app.quit)
+            return {"ok": True}
+        raise ValueError(f"未知方法: {method}")
+
+    def handle_ipc(self, method, params):
+        if method == "ping":
+            return {"ok": True, "service": "widgets", "pid": os.getpid()}
+        task = Task(method, params)
+        self.tasks.put(task)
+        if not task.event.wait(15.0 if method not in ("open_file_dialog", "open_folder_dialog") else 600.0):
+            raise ipc.IpcError(f"Widgets 处理超时: {method}")
+        if task.error:
+            raise ipc.IpcError(task.error)
+        return task.result
+
+    def run(self):
+        self.tray.show()
+        QTimer.singleShot(0, lambda: None)
+        return self.app.exec()
+
+
+def main() -> int:
+    log_mod.setup_logging("widgets_service")
+    guard = process.SingleInstance("EasyClassWidgets")
+    if guard.already_running:
+        log.info("EasyClassWidgets 已在运行，当前进程退出")
+        return 0
+
+    widgets = WidgetsApp()
+
+    server = ipc.RpcServer(widgets.handle_ipc)
+    server.start_background()
+    paths.write_runtime(
+        "widgets",
+        {
+            "pid": os.getpid(),
+            "port": server.port,
+            "started_at": time.time(),
+            "url": f"http://127.0.0.1:{server.port}",
+        },
+    )
+    log.info("EasyClassWidgets IPC 监听 127.0.0.1:%s", server.port)
+
+    try:
+        return widgets.run()
+    finally:
+        server.shutdown()
+        info = paths.read_runtime("widgets")
+        if info and info.get("pid") == os.getpid():
+            try:
+                paths.runtime_file("widgets").unlink(missing_ok=True)
+            except Exception:
+                pass
+        guard.release()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

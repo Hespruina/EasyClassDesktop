@@ -1,0 +1,185 @@
+"""路径、运行时状态与配置解析。"""
+import json
+import os
+import sys
+from pathlib import Path
+
+COMPILED = "__compiled__" in globals()
+
+SERVICE_SPECS = {
+    "easycore": {"exe": "EasyCore", "runtime": "easycore", "args": ["--daemon"], "title": "EasyCore"},
+    "webview": {"exe": "EasyClassWebview", "runtime": "webview", "args": ["--daemon"], "title": "EasyClassWebview"},
+    "widgets": {"exe": "EasyClassWidgets", "runtime": "widgets", "args": ["--daemon"], "title": "EasyClassWidgets"},
+    "launcher": {"exe": "EasyClassLauncher", "runtime": "launcher", "args": ["--daemon"], "title": "EasyClassLauncher"},
+    "packagemanager": {"exe": "EasyClassPackageManager", "runtime": "packagemanager", "args": [], "title": "EasyClassPackageManager"},
+}
+
+DEFAULT_CONFIG = {
+    "cloud_base": "https://easyclass.zhrhello.top/easycore",
+    "cloud_backup_base": "https://easyclass-cf.zhrhello.top/easycore",
+    "webview_max_instances": 4,
+}
+
+
+def is_compiled() -> bool:
+    return COMPILED
+
+
+def local_appdata() -> Path:
+    raw = os.environ.get("LOCALAPPDATA")
+    if raw:
+        return Path(raw)
+    return Path.home() / "AppData" / "Local"
+
+
+def data_root() -> Path:
+    raw = os.environ.get("EASYCLASS_DATA_DIR")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return local_appdata() / "EasyClassDesktop"
+
+
+def runtime_dir() -> Path:
+    p = data_root() / "runtime"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def logs_dir() -> Path:
+    p = data_root() / "logs"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def app_data_dir() -> Path:
+    p = data_root() / "data"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def install_dir() -> Path:
+    raw = os.environ.get("EASYCLASS_INSTALL_DIR")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if COMPILED:
+        here = Path(sys.executable).resolve().parent
+        for cand in [here, *here.parents]:
+            # 安装根目录的判定：必须同时存在核心应用与 apps 目录（或其它核心应用），
+            # 避免把 <安装目录>/EasyClassLauncher 误判为安装根（其内也有同名 exe）。
+            has_core = (cand / "EasyCore").is_dir() or (cand / "EasyCore.exe").exists()
+            has_root_layout = (
+                (cand / "apps").is_dir()
+                or (cand / "EasyClassWebview").is_dir()
+                or (cand / "EasyClassWebview.exe").exists()
+            )
+            if has_core and has_root_layout:
+                return cand
+    return local_appdata() / "Programs" / "EasyClassDesktop"
+
+
+def apps_dir() -> Path:
+    p = install_dir() / "apps"
+    return p
+
+
+def core_exe(name: str) -> Path:
+    """核心/管理端可执行文件路径（兼容子目录与根目录两种布局）。"""
+    root = install_dir()
+    sub = root / name / f"{name}.exe"
+    if sub.exists():
+        return sub
+    flat = root / f"{name}.exe"
+    if flat.exists():
+        return flat
+    return sub
+
+
+def service_exe(service: str) -> Path:
+    return core_exe(SERVICE_SPECS[service]["exe"])
+
+
+def resources_dir() -> Path:
+    if COMPILED:
+        return Path(sys.executable).resolve().parent / "resources"
+    return Path(__file__).resolve().parents[2] / "resources"
+
+
+def runtime_file(name: str) -> Path:
+    return runtime_dir() / f"{name}.json"
+
+
+def read_json(path: Path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json_atomic(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def read_runtime(name: str):
+    data = read_json(runtime_file(name))
+    if not isinstance(data, dict):
+        return None
+    try:
+        data["port"] = int(data["port"])
+    except Exception:
+        return None
+    return data
+
+
+def write_runtime(name: str, data: dict) -> None:
+    write_json_atomic(runtime_file(name), data)
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    stored = read_json(data_root() / "config.json")
+    if isinstance(stored, dict):
+        cfg.update(stored)
+    env_cloud = os.environ.get("EASYCLASS_CLOUD_BASE")
+    if env_cloud:
+        cfg["cloud_base"] = env_cloud
+    env_cloud_backup = os.environ.get("EASYCLASS_CLOUD_BACKUP_BASE")
+    if env_cloud_backup:
+        cfg["cloud_backup_base"] = env_cloud_backup
+    env_max = os.environ.get("EASYCLASS_WEBVIEW_MAX")
+    if env_max:
+        try:
+            cfg["webview_max_instances"] = int(env_max)
+        except ValueError:
+            pass
+    cfg["cloud_base"] = str(cfg.get("cloud_base") or DEFAULT_CONFIG["cloud_base"]).rstrip("/")
+    cfg["cloud_backup_base"] = str(
+        cfg.get("cloud_backup_base") or DEFAULT_CONFIG["cloud_backup_base"]
+    ).rstrip("/")
+    try:
+        cfg["webview_max_instances"] = max(1, int(cfg.get("webview_max_instances") or 4))
+    except Exception:
+        cfg["webview_max_instances"] = 4
+    return cfg
+
+
+def cloud_bases(cfg: dict = None) -> list:
+    """返回云端地址列表：[主地址, 备用地址]（去重）。"""
+    cfg = cfg or load_config()
+    bases = []
+    for key in ("cloud_base", "cloud_backup_base"):
+        base = str(cfg.get(key) or "").strip().rstrip("/")
+        if base and base not in bases:
+            bases.append(base)
+    return bases
+
+
+def save_config(updates: dict) -> dict:
+    cfg = load_config()
+    cfg.update(updates or {})
+    write_json_atomic(data_root() / "config.json", cfg)
+    return cfg

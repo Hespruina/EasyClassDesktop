@@ -1,0 +1,584 @@
+"""EasyClassLauncher 服务：常驻协调器、本地 HTTP 界面、安装任务与窗口托管。"""
+import json
+import logging
+import os
+import secrets
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import requests
+from flask import Flask, jsonify, request, send_from_directory
+from werkzeug.serving import make_server
+
+from easyclass_sdk import cloud, easycore, ipc, paths, process, widgets
+from easyclass_sdk.webview_client import WebviewSession
+
+log = logging.getLogger("launcher")
+
+LAUNCHER_TOOL_ID = "EasyClassLauncher"
+LAUNCHER_VERSION = "1.0.0"
+
+
+def _scan_installed():
+    root = paths.apps_dir()
+    out = []
+    if not root.exists():
+        return out
+    for d in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        manifest_path = d / "ec-package.json"
+        if not manifest_path.exists():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        out.append(
+            {
+                "id": str(manifest.get("id") or d.name),
+                "name": str(manifest.get("name") or d.name),
+                "version": str(manifest.get("version") or ""),
+                "description": str(manifest.get("description") or ""),
+                "entry": str(manifest.get("entry") or ""),
+                "install_dir": str(d),
+                "shortcut_name": str(manifest.get("shortcut_name") or manifest.get("name") or d.name),
+                "icon": str(manifest.get("icon") or ""),
+                "publisher": str(manifest.get("publisher") or ""),
+            }
+        )
+    return out
+
+
+class LauncherService:
+    def __init__(self, web_dir: Path):
+        self.web_dir = web_dir
+        self.cfg = paths.load_config()
+        self.http_port = 0
+        self.launcher_url = ""
+        self._http_server = None
+        self._ipc_server = None
+        self._stop = threading.Event()
+        self._lock = threading.RLock()
+        self._catalog_lock = threading.Lock()
+        self._catalog_cache = {"ts": 0.0, "packages": None, "error": None}
+        self.install_task = None
+        self.main_window_requested = False
+        self._webview_session = None
+
+    # ---------- 启动 ----------
+    def start(self, show_ui: bool = True):
+        self._boot_services()
+        self._ensure_http()
+        self._ensure_ipc()
+        self._webview_session = WebviewSession(
+            LAUNCHER_TOOL_ID,
+            on_event=self._on_webview_event,
+            session_provider=self._provide_webview_session,
+            auto_reconnect=True,
+        )
+        self._webview_session.start()
+        if show_ui:
+            threading.Thread(target=self.show_launcher, name="launcher-show", daemon=True).start()
+
+    def _boot_services(self):
+        # 本地 EasyCore 负责账号与端口分配
+        try:
+            process.ensure_service("easycore", timeout=30)
+            self._easycore_port = easycore.allocate_port(LAUNCHER_TOOL_ID)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("EasyCore 启动失败，回退本地端口: %s", exc)
+            self._easycore_port = process.allocate_free_port()
+        # 原生窗口服务（托盘/通知/文件对话框/悬浮窗）随桌面启动常驻
+        try:
+            process.ensure_service("widgets", timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("EasyClassWidgets 启动失败: %s", exc)
+
+    def _ensure_http(self):
+        launcher = self
+        app = Flask(__name__, static_folder=None)
+        try:
+            app.json.ensure_ascii = False
+        except Exception:
+            pass
+
+        @app.after_request
+        def _no_cache(resp):
+            if request.path.startswith("/api/"):
+                resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+        @app.route("/")
+        def index():
+            return send_from_directory(str(launcher.web_dir), "index.html")
+
+        @app.route("/api/launcher/state", methods=["GET"])
+        def api_state():
+            return jsonify(launcher.get_state())
+
+        @app.route("/api/launcher/refresh", methods=["POST"])
+        def api_refresh():
+            data = launcher.get_catalog(force=True)
+            return jsonify({"ok": True, "catalog": data["packages"], "error": data["error"]})
+
+        @app.route("/api/launcher/install", methods=["POST"])
+        def api_install():
+            body = request.get_json(silent=True) or {}
+            package_id = str(body.get("package_id") or "").strip()
+            if not package_id:
+                return jsonify({"ok": False, "error": "缺少 package_id"}), 400
+            ok, payload = launcher.start_task("install", package_id)
+            status = 200 if ok else 409
+            return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")}), status
+
+        @app.route("/api/launcher/install_status", methods=["GET"])
+        def api_install_status():
+            task_id = request.args.get("task_id")
+            return jsonify({"ok": True, "task": launcher.get_task(task_id)})
+
+        @app.route("/api/launcher/uninstall", methods=["POST"])
+        def api_uninstall():
+            body = request.get_json(silent=True) or {}
+            package_id = str(body.get("package_id") or "").strip()
+            if not package_id:
+                return jsonify({"ok": False, "error": "缺少 package_id"}), 400
+            ok, payload = launcher.start_task("uninstall", package_id)
+            status = 200 if ok else 409
+            return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")}), status
+
+        @app.route("/api/launcher/launch", methods=["POST"])
+        def api_launch():
+            body = request.get_json(silent=True) or {}
+            package_id = str(body.get("package_id") or "").strip()
+            ok, err = launcher.launch_app(package_id)
+            if not ok:
+                return jsonify({"ok": False, "error": err}), 400
+            return jsonify({"ok": True})
+
+        @app.route("/api/launcher/account", methods=["GET"])
+        def api_account():
+            return jsonify({"ok": True, "user": launcher.get_account()})
+
+        @app.route("/api/launcher/account/open", methods=["POST"])
+        def api_account_open():
+            try:
+                launcher.open_easycore()
+                return jsonify({"ok": True})
+            except Exception as exc:  # noqa: BLE001
+                return jsonify({"ok": False, "error": str(exc)}), 500
+
+        @app.route("/api/launcher/app_icon/<package_id>", methods=["GET"])
+        def api_app_icon(package_id):
+            for app in _scan_installed():
+                if app["id"].lower() == package_id.lower():
+                    if app["icon"]:
+                        icon_path = Path(app["install_dir"]) / app["icon"]
+                        if icon_path.is_file():
+                            return send_from_directory(str(icon_path.parent), icon_path.name)
+            return ("", 404)
+
+        @app.route("/health", methods=["GET"])
+        def health():
+            return jsonify({"ok": True, "status": "ok", "service": "launcher", "pid": os.getpid(), "port": launcher.http_port})
+
+        bind_port = int(getattr(self, "_easycore_port", 0) or 0)
+        try:
+            server = make_server("127.0.0.1", bind_port, app, threaded=True)
+        except OSError:
+            server = make_server("127.0.0.1", 0, app, threaded=True)
+        # 绑定后再写端口；注册工具需要真实端口
+        self.http_port = int(server.server_port)
+        self.launcher_url = f"http://127.0.0.1:{self.http_port}/"
+        self._http_server = server
+        threading.Thread(target=server.serve_forever, name="launcher-http", daemon=True).start()
+        try:
+            easycore.register_tool("EasyClassLauncher", self.http_port, os.getpid(), "课易应用中心")
+        except Exception:
+            pass
+        log.info("Launcher 界面服务监听 %s", self.launcher_url)
+
+    def _ensure_ipc(self):
+        server = ipc.RpcServer(self._handle_ipc)
+        self._ipc_server = server
+        server.start_background()
+        paths.write_runtime(
+            "launcher",
+            {
+                "pid": os.getpid(),
+                "ipc_port": server.port,
+                "port": server.port,
+                "http_port": self.http_port,
+                "url": self.launcher_url,
+                "started_at": time.time(),
+                "version": LAUNCHER_VERSION,
+            },
+        )
+        log.info("Launcher IPC 监听 127.0.0.1:%s", server.port)
+
+    # ---------- IPC ----------
+    def _handle_ipc(self, method, params):
+        params = params or {}
+        if method == "ping":
+            return {"ok": True, "service": "launcher", "pid": os.getpid()}
+        if method == "launcher.show":
+            threading.Thread(target=self.show_launcher, name="launcher-show", daemon=True).start()
+            return {"ok": True}
+        if method == "webview.session":
+            tool_id = str(params.get("tool_id") or "unknown")
+            pid = int(params.get("pid") or 0)
+            return self.create_webview_session(tool_id, pid)
+        if method == "service.ensure":
+            name = str(params.get("name") or "")
+            if name not in ("easycore", "widgets", "webview"):
+                raise ipc.IpcError(f"不支持的服务: {name}")
+            info = process.ensure_service(name)
+            return {"name": name, "port": info.get("port"), "pid": info.get("pid")}
+        if method == "easycore.open":
+            threading.Thread(target=self.open_easycore, name="easycore-open", daemon=True).start()
+            return {"ok": True}
+        if method == "shutdown":
+            threading.Thread(target=self._shutdown, name="launcher-shutdown", daemon=True).start()
+            return {"ok": True}
+        raise ipc.IpcError(f"未知方法: {method}")
+
+    def create_webview_session(self, tool_id: str, pid: int = 0):
+        info = process.ensure_service("webview", timeout=45)
+        port = int(info["port"])
+        admin_token = str(info.get("admin_token") or "")
+        res = ipc.hello_call(
+            port,
+            {"role": "admin", "token": admin_token},
+            "session.create",
+            {"tool_id": tool_id, "pid": int(pid or 0)},
+            timeout=15.0,
+        )
+        return {"port": port, "token": res["token"], "tool_id": tool_id}
+
+    def _provide_webview_session(self):
+        res = self.create_webview_session(LAUNCHER_TOOL_ID, os.getpid())
+        return int(res["port"]), res["token"]
+
+    # ---------- 窗口 ----------
+    def show_launcher(self):
+        session = self._webview_session
+        if session is None:
+            return
+        with self._lock:
+            has_main = "main" in session.desired
+            if has_main:
+                try:
+                    session.focus_window("main")
+                    return
+                except Exception:
+                    pass
+            self.main_window_requested = True
+        session.create_window(
+            "main",
+            url=self.launcher_url,
+            title="EasyClass 课易",
+            width=1180,
+            height=780,
+            min_width=960,
+            min_height=640,
+            capabilities=["notify", "fileDialog", "account", "window"],
+        )
+        log.info("已请求显示课易主窗口 -> %s", self.launcher_url)
+
+    def open_easycore(self):
+        session = self._webview_session
+        if session is None:
+            return
+        info = process.ensure_service("easycore", timeout=30)
+        url = f"http://127.0.0.1:{info['port']}/"
+        with self._lock:
+            if "easycore" in session.desired:
+                try:
+                    session.focus_window("easycore")
+                    return
+                except Exception:
+                    pass
+        session.create_window(
+            "easycore",
+            url=url,
+            title="EasyClass 账户中心",
+            width=900,
+            height=720,
+            min_width=700,
+            min_height=560,
+            capabilities=["notify", "fileDialog", "account", "window"],
+        )
+        log.info("已请求打开 EasyCore 账户中心窗口 -> %s", url)
+
+    def _on_webview_event(self, name: str, data: dict):
+        log.info("Webview 事件 %s: %s", name, data)
+        if name in ("window.closed", "window.evicted"):
+            window_id = str((data or {}).get("window_id") or "")
+            session = self._webview_session
+            if session and window_id:
+                session.forget_window(window_id)
+            if window_id == "main":
+                with self._lock:
+                    self.main_window_requested = False
+
+    # ---------- 账户 ----------
+    def get_account(self):
+        try:
+            easycore.ensure()
+            return easycore.get_user_info(timeout=35.0)
+        except Exception:
+            return {
+                "user_id": 0,
+                "name": "游客",
+                "username": "guest",
+                "is_guest": True,
+            }
+
+    # ---------- 目录 ----------
+    def get_catalog(self, force: bool = False):
+        now = time.time()
+        with self._catalog_lock:
+            if not force and self._catalog_cache["packages"] is not None and now - self._catalog_cache["ts"] < 15:
+                return {"packages": self._catalog_cache["packages"], "error": self._catalog_cache["error"]}
+        packages = []
+        error = None
+
+        def _fetch(base: str):
+            resp = requests.get(f"{base}/api/packages", timeout=30, headers={"Accept": "application/json"})
+            if resp.status_code in (502, 503, 504):
+                raise cloud.CloudUnavailableError(f"云端返回异常状态: {resp.status_code}")
+            resp.raise_for_status()
+            data = resp.json()
+            items = data.get("packages") if isinstance(data, dict) else data
+            if not isinstance(items, list):
+                raise ValueError("云端返回的目录格式不正确")
+            result = []
+            for p in items:
+                if isinstance(p, dict) and p.get("id"):
+                    icon_url = str(p.get("icon_url") or "")
+                    if icon_url.startswith("/"):
+                        icon_url = base.rstrip("/") + icon_url
+                    result.append(
+                        {
+                            "id": str(p.get("id")),
+                            "name": str(p.get("name") or p.get("id")),
+                            "version": str(p.get("version") or ""),
+                            "description": str(p.get("description") or ""),
+                            "publisher": str(p.get("publisher") or ""),
+                            "size": int(p.get("size") or 0),
+                            "icon_url": icon_url,
+                            "updated_at": p.get("updated_at") or "",
+                        }
+                    )
+            return result
+
+        try:
+            packages, _base = cloud.run(_fetch)
+        except Exception as exc:  # noqa: BLE001
+            error = f"无法连接云端 EasyCore：{exc}"
+        with self._catalog_lock:
+            self._catalog_cache = {"ts": time.time(), "packages": packages, "error": error}
+        return {"packages": packages, "error": error}
+
+    def get_state(self):
+        installed = _scan_installed()
+        catalog = self.get_catalog()
+        return {
+            "ok": True,
+            "launcher": {"version": LAUNCHER_VERSION, "pid": os.getpid(), "url": self.launcher_url},
+            "cloud_base": cloud.active_base() or paths.load_config()["cloud_base"],
+            "installed": installed,
+            "catalog": catalog["packages"],
+            "catalog_error": catalog["error"],
+            "install_task": self.get_task(),
+            "account": self.get_account(),
+            "services": {
+                "easycore": process.service_alive("easycore"),
+                "webview": process.service_alive("webview"),
+                "widgets": process.service_alive("widgets"),
+            },
+        }
+
+    # ---------- 安装/卸载任务 ----------
+    def start_task(self, mode: str, package_id: str):
+        with self._lock:
+            current = self.install_task
+            if current and current.get("status") == "running":
+                return False, {"message": "已有安装任务正在进行中，请稍候"}
+            task = {
+                "task_id": uuid.uuid4().hex[:12],
+                "mode": mode,
+                "package_id": package_id,
+                "status": "running",
+                "percent": 0,
+                "message": "准备中…",
+                "error": None,
+                "result": None,
+                "started_at": time.time(),
+            }
+            self.install_task = task
+        threading.Thread(target=self._run_package_manager, args=(task,), name="pm-task", daemon=True).start()
+        return True, task
+
+    def get_task(self, task_id=None):
+        with self._lock:
+            task = self.install_task
+            if not task:
+                return None
+            if task_id and task.get("task_id") != task_id:
+                return task
+            return dict(task)
+
+    def _update_task(self, task, **changes):
+        with self._lock:
+            if self.install_task is task:
+                task.update(changes)
+
+    def _run_package_manager(self, task):
+        mode = task["mode"]
+        package_id = task["package_id"]
+        exe = paths.core_exe("EasyClassPackageManager")
+        if not exe.exists():
+            self._update_task(task, status="error", error=f"找不到 EasyClassPackageManager：{exe}", message="安装程序缺失")
+            return
+        cloud_base = cloud.active_base() or paths.load_config()["cloud_base"]
+        args = [str(exe), mode, "--package-id", package_id, "--install-root", str(paths.apps_dir())]
+        if mode == "install":
+            args += ["--catalog-url", f"{cloud_base}/api/packages"]
+        log.info("启动 PackageManager: %s", " ".join(args))
+        try:
+            proc = subprocess.Popen(
+                args,
+                cwd=str(exe.parent),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._update_task(task, status="error", error=str(exc), message="无法启动安装程序")
+            return
+
+        err_lines = []
+
+        def _read_err():
+            try:
+                for line in proc.stderr:
+                    if line.strip():
+                        err_lines.append(line.strip())
+            except Exception:
+                pass
+
+        threading.Thread(target=_read_err, daemon=True).start()
+        final_status = None
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except Exception:
+                    log.info("PackageManager: %s", line)
+                    continue
+                kind = evt.get("event")
+                if kind == "progress":
+                    self._update_task(
+                        task,
+                        percent=int(evt.get("percent") or task.get("percent") or 0),
+                        message=str(evt.get("message") or ""),
+                    )
+                elif kind == "done":
+                    final_status = "success"
+                    message = "卸载完成" if mode == "uninstall" else "安装完成"
+                    self._update_task(task, status="success", percent=100, message=message, result=evt)
+                elif kind == "error":
+                    final_status = "error"
+                    self._update_task(task, status="error", error=str(evt.get("message") or "操作失败"), message="操作失败")
+            proc.wait(timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            self._update_task(task, status="error", error=str(exc), message="安装进程异常")
+            return
+        if final_status is None:
+            with self._lock:
+                current_status = task.get("status")
+            if current_status == "running":
+                detail = err_lines[-1] if err_lines else f"退出码 {proc.returncode}"
+                self._update_task(task, status="error", error=detail, message="操作失败")
+        log.info("PackageManager 结束: status=%s", task.get("status"))
+
+    # ---------- 启动已安装应用 ----------
+    def launch_app(self, package_id: str):
+        apps = {a["id"].lower(): a for a in _scan_installed()}
+        app = apps.get(package_id.lower())
+        if not app:
+            return False, "应用未安装"
+        entry = Path(app["install_dir"]) / app["entry"]
+        if not entry.exists():
+            return False, f"入口文件不存在: {entry}"
+        try:
+            process.spawn_detached(entry, [], cwd=entry.parent)
+            return True, None
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+
+    # ---------- 退出 ----------
+    def _shutdown(self):
+        log.info("收到退出指令，正在关闭 EasyClass 桌面服务…")
+        self._stop.set()
+        try:
+            if self._webview_session:
+                self._webview_session.stop()
+        except Exception:
+            pass
+        # 关闭 Webview / Widgets / EasyCore
+        try:
+            info = paths.read_runtime("webview")
+            if info:
+                ipc.hello_call(
+                    info["port"],
+                    {"role": "admin", "token": info.get("admin_token", "")},
+                    "shutdown",
+                    {},
+                    timeout=3.0,
+                )
+        except Exception:
+            pass
+        try:
+            info = paths.read_runtime("widgets")
+            if info:
+                ipc.rpc_call(info["port"], "quit", {}, timeout=2.0)
+        except Exception:
+            pass
+        try:
+            info = paths.read_runtime("easycore")
+            if info and info.get("pid"):
+                process.kill_pid(int(info["pid"]))
+        except Exception:
+            pass
+        try:
+            if self._ipc_server:
+                self._ipc_server.shutdown()
+        except Exception:
+            pass
+        time.sleep(0.4)
+        for name in ("launcher", "easycore", "widgets"):
+            try:
+                info = paths.read_runtime(name)
+                if info and info.get("pid") == os.getpid():
+                    paths.runtime_file(name).unlink(missing_ok=True)
+            except Exception:
+                pass
+        os._exit(0)
+
+    def wait(self):
+        while not self._stop.wait(0.5):
+            pass

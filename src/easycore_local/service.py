@@ -1,0 +1,654 @@
+"""EasyCore 本地服务：云端账号会话托管、云端 app 长连接、工具发现与端口分配。
+
+账号不是本地账号：本地 EasyCore 只保存云端账号登录后获得的云端会话 Cookie，
+通过专用的云端 app WebSocket 长连接同步登录态，并代为工具转发云端请求（云名单等）。
+对云端的任何请求超时统一为 30 秒。
+"""
+import base64
+import http.client
+import json
+import logging
+import os
+import secrets
+import socket
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, urlencode, urlsplit
+
+from flask import Flask, jsonify, redirect, request
+
+from easyclass_sdk import cloud, paths
+
+log = logging.getLogger("easycore_local")
+APP_VERSION = "1.0.0"
+CLOUD_TIMEOUT = 30.0
+
+GUEST_USER = {
+    "user_id": 0,
+    "id": 0,
+    "name": "游客",
+    "username": "guest",
+    "email": None,
+    "avatar_url": None,
+    "is_guest": True,
+    "is_sub": False,
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+class LocalCoreState:
+    def __init__(self, web_dir: Path):
+        self.web_dir = web_dir
+        self.db_path = paths.app_data_dir() / "easycore_local.db"
+        self.port = 0
+        self.cloud_link = None
+        self._lock = threading.RLock()
+        self._user_cache = (0.0, None)
+        self._last_cloud_error = None
+        self._cloud_connected = None
+        self._prefer_http_next = False
+        self._init_db()
+
+    def _connect(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self):
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+                CREATE TABLE IF NOT EXISTS tools (
+                    tool_id TEXT PRIMARY KEY,
+                    port INTEGER,
+                    pid INTEGER,
+                    title TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS ports (
+                    port INTEGER PRIMARY KEY,
+                    tool_id TEXT,
+                    allocated_at TEXT
+                );
+                """
+            )
+            conn.commit()
+
+    # ---------- settings ----------
+    def get_setting(self, key: str, default=None):
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            return row["value"] if row and row["value"] is not None else default
+
+    def set_setting(self, key: str, value) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+            conn.commit()
+
+    def delete_setting(self, key: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+            conn.commit()
+
+    # ---------- 云端 HTTP（统一 30s 超时） ----------
+    def _cloud_base(self) -> str:
+        return cloud.active_base() or paths.load_config()["cloud_base"].rstrip("/")
+
+    def _store_set_cookies(self, cookie_name: str, set_cookies):
+        for raw_cookie in set_cookies or []:
+            try:
+                first = raw_cookie.split(";", 1)[0]
+                name, sep, value = first.partition("=")
+                name, value = name.strip(), value.strip()
+                if not sep or not name:
+                    continue
+                if value in ('""', ""):
+                    if (self.get_setting("cloud_cookie_name") or "easycore_session") == name:
+                        self.delete_setting("cloud_session_id")
+                    continue
+                if name == cookie_name or name == "easycore_session":
+                    self.set_setting("cloud_cookie_name", name)
+                    self.set_setting("cloud_session_id", value)
+            except Exception:
+                pass
+
+    def _cloud_http_once(self, base: str, method: str, path: str, body: bytes, content_type: str,
+                         timeout: float, with_session: bool):
+        parsed = urlsplit(base)
+        host = parsed.hostname or "localhost"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        prefix = parsed.path.rstrip("/")
+        target_path = path if path.startswith("/") else "/" + path
+        target = prefix + target_path
+        headers = {"Accept": "application/json", "User-Agent": "EasyClassLocalCore/1.0"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        cookie_name = self.get_setting("cloud_cookie_name") or "easycore_session"
+        session_id = self.get_setting("cloud_session_id")
+        if with_session and session_id:
+            headers["Cookie"] = f"{cookie_name}={session_id}"
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=timeout)
+        try:
+            conn.request(method.upper(), target, body=body if body else None, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            set_cookies = resp.headers.get_all("Set-Cookie") or []
+            out_headers = {}
+            ct = resp.getheader("Content-Type")
+            if ct:
+                out_headers["Content-Type"] = ct
+            loc = resp.getheader("Location")
+            if loc:
+                out_headers["Location"] = loc
+        finally:
+            conn.close()
+        if status in (502, 503, 504):
+            raise cloud.CloudUnavailableError(f"云端返回异常状态: {status}")
+        return status, out_headers, raw, set_cookies, cookie_name
+
+    def _cloud_http_raw(self, method: str, path: str, body: bytes = b"", content_type: str = None,
+                        timeout: float = CLOUD_TIMEOUT, with_session: bool = True):
+        """向云端发请求并返回 (status, headers_dict, raw_bytes)，默认超时 30s；主地址不可用时自动切换备用地址。"""
+        (status, out_headers, raw, set_cookies, cookie_name), _base = cloud.run(
+            lambda base: self._cloud_http_once(
+                base, method, path, body, content_type, timeout, with_session
+            )
+        )
+        self._store_set_cookies(cookie_name, set_cookies)
+        return status, out_headers, raw
+
+    def _cloud_request(self, method: str, subpath: str, payload=None,
+                       timeout: float = CLOUD_TIMEOUT, with_session: bool = True):
+        """请求云端 JSON 接口（默认 30s 超时），自动捕获云端下发的会话 Cookie。"""
+        body = b""
+        content_type = None
+        if payload is not None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            content_type = "application/json"
+        status, _, raw = self._cloud_http_raw(
+            method, "/" + subpath.lstrip("/"), body=body, content_type=content_type,
+            timeout=timeout, with_session=with_session,
+        )
+        data = None
+        if raw:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
+                data = raw
+        return status, data
+
+    # ---------- 云端账号 ----------
+    def _fallback_user(self):
+        cached = self.get_setting("cloud_user_json")
+        if cached:
+            try:
+                user = json.loads(cached)
+                if isinstance(user, dict):
+                    return user
+            except Exception:
+                pass
+        return dict(GUEST_USER)
+
+    def _save_user(self, user: dict):
+        self.set_setting("cloud_user_json", json.dumps(user, ensure_ascii=False))
+        with self._lock:
+            self._user_cache = (time.time(), user)
+
+    def apply_link_user(self, user):
+        """由云端长连接心跳/欢迎帧同步当前用户；None 表示云端会话已失效。"""
+        with self._lock:
+            if isinstance(user, dict):
+                self.set_setting("cloud_user_json", json.dumps(user, ensure_ascii=False))
+                self._user_cache = (time.time(), user)
+            elif user is None:
+                self.delete_setting("cloud_session_id")
+                self.delete_setting("cloud_user_json")
+                self._user_cache = (0.0, None)
+
+    def get_user(self, force: bool = False, use_link: bool = True):
+        """返回云端当前用户（未登录云端时自动获得云端游客会话）。"""
+        now = time.time()
+        with self._lock:
+            ts, cached = self._user_cache
+        if not force and cached is not None and now - ts < 1.5:
+            return cached
+
+        link = self.cloud_link
+        if not force:
+            if self._prefer_http_next:
+                self._prefer_http_next = False
+            elif use_link and link is not None and link.connected:
+                if cached is not None:
+                    # 长连接心跳会持续同步登录态；直接返回缓存避免阻塞界面
+                    with self._lock:
+                        self._user_cache = (now, cached)
+                    return cached
+                try:
+                    user = link.get_user(timeout=CLOUD_TIMEOUT)
+                    if isinstance(user, dict):
+                        self._save_user(user)
+                        return user
+                    if user is None:
+                        self.apply_link_user(None)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("通过云端长连接获取用户失败：%s", exc)
+
+        try:
+            status, data = self._cloud_request("GET", "/api/user/info", timeout=CLOUD_TIMEOUT)
+            self._last_cloud_error = None
+            self._cloud_connected = True
+            if status == 200 and isinstance(data, dict) and isinstance(data.get("user"), dict):
+                user = data["user"]
+                self._save_user(user)
+                return user
+            self._last_cloud_error = f"云端返回异常状态: {status}"
+        except Exception as exc:  # noqa: BLE001
+            self._last_cloud_error = str(exc)
+            self._cloud_connected = False
+            log.warning("读取云端用户信息失败: %s", exc)
+        user = self._fallback_user()
+        with self._lock:
+            self._user_cache = (time.time(), user)
+        return user
+
+    def invalidate_user_cache(self):
+        with self._lock:
+            self._user_cache = (0.0, None)
+
+    def _notify_link_session_changed(self):
+        link = self.cloud_link
+        if link is not None:
+            try:
+                link.on_session_changed()
+            except Exception:
+                pass
+
+    def cloud_login_url(self) -> str:
+        state = secrets.token_urlsafe(24)
+        self.set_setting("cloud_login_state", state)
+        self.set_setting("cloud_login_state_at", str(time.time()))
+        self.invalidate_user_cache()
+        callback = f"http://127.0.0.1:{self.port}/api/cloud/auth/callback"
+        query = urlencode({"redirect": callback, "state": state})
+        return f"{self._cloud_base()}/desktop-login?{query}"
+
+    def complete_cloud_login(self, code: str, state: str):
+        expected = self.get_setting("cloud_login_state") or ""
+        started_at = self.get_setting("cloud_login_state_at") or "0"
+        try:
+            fresh = time.time() - float(started_at) < 900
+        except Exception:
+            fresh = False
+        if not expected or not state or not secrets.compare_digest(expected, state) or not fresh:
+            raise ValueError("登录状态已失效，请重新点击登录")
+        if not code:
+            raise ValueError("缺少云端授权码")
+        status, data = self._cloud_request(
+            "POST", "/api/desktop-auth/exchange", payload={"code": code}, timeout=CLOUD_TIMEOUT, with_session=False
+        )
+        if status != 200 or not isinstance(data, dict) or not data.get("success"):
+            message = data.get("error") if isinstance(data, dict) else "云端授权失败"
+            raise ValueError(message or "云端授权失败")
+        session_id = str(data.get("session_id") or "")
+        cookie_name = str(data.get("cookie_name") or "easycore_session")
+        user = data.get("user") if isinstance(data.get("user"), dict) else None
+        if not session_id or not user:
+            raise ValueError("云端授权响应不完整")
+        self.set_setting("cloud_cookie_name", cookie_name)
+        self.set_setting("cloud_session_id", session_id)
+        self._save_user(user)
+        self.delete_setting("cloud_login_state")
+        self.delete_setting("cloud_login_state_at")
+        log.info("云端账号登录成功：%s (%s)", user.get("username"), user.get("user_id"))
+        self._notify_link_session_changed()
+        return user
+
+    def cloud_logout(self):
+        try:
+            self._cloud_request("POST", "/api/logout", payload={}, timeout=CLOUD_TIMEOUT, with_session=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("云端登出请求失败: %s", exc)
+        self.delete_setting("cloud_session_id")
+        self.delete_setting("cloud_user_json")
+        self.invalidate_user_cache()
+        self._prefer_http_next = True
+        self._notify_link_session_changed()
+        return True
+
+    def get_cloud_session(self):
+        """给本地工具提供云端会话 Cookie（兼容旧接口；新工具应走 /api/cloud/forward）。"""
+        session_id = self.get_setting("cloud_session_id")
+        cookie_name = self.get_setting("cloud_cookie_name") or "easycore_session"
+        if not session_id:
+            self.get_user(force=True)
+            session_id = self.get_setting("cloud_session_id")
+            cookie_name = self.get_setting("cloud_cookie_name") or "easycore_session"
+        if not session_id:
+            return None
+        return {"cookie_name": cookie_name, "session_id": session_id, "user": self.get_user()}
+
+    # ---------- 云端代发（WS 优先，HTTP 回退，超时 30s） ----------
+    def cloud_forward(self, method: str, path: str, query: str = "", headers=None, body: bytes = b""):
+        method = method.upper()
+        link = self.cloud_link
+        if link is not None and link.connected:
+            try:
+                return link.request(method, path, query, headers or {}, body or b"", timeout=CLOUD_TIMEOUT)
+            except TimeoutError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("云端长连接代发失败，回退 HTTP：%s", exc)
+        if link is not None:
+            link.http_fallbacks += 1
+        headers = headers or {}
+        content_type = headers.get("Content-Type")
+        target = path + (("?" + query) if query else "")
+        status, out_headers, raw = self._cloud_http_raw(
+            method, target, body=body or b"", content_type=content_type, timeout=CLOUD_TIMEOUT
+        )
+        return {"status": status, "headers": out_headers, "body": raw}
+
+    # ---------- 端口与工具 ----------
+    def _free_port(self, conn) -> int:
+        used = {int(r["port"]) for r in conn.execute("SELECT port FROM ports").fetchall()}
+        for _ in range(200):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = int(s.getsockname()[1])
+            if port >= 1024 and port not in used:
+                return port
+        raise RuntimeError("无法分配端口")
+
+    def allocate_port(self, tool_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM ports WHERE tool_id=?", (tool_id,))
+            port = self._free_port(conn)
+            conn.execute(
+                "INSERT INTO ports(port, tool_id, allocated_at) VALUES (?,?,?)",
+                (port, tool_id, _now()),
+            )
+            conn.commit()
+            return port
+
+    def release_port(self, port=None, tool_id=None) -> None:
+        with self._lock, self._connect() as conn:
+            if port is not None:
+                conn.execute("DELETE FROM ports WHERE port=?", (int(port),))
+            if tool_id:
+                conn.execute("DELETE FROM ports WHERE tool_id=?", (tool_id,))
+            conn.commit()
+
+    def register_tool(self, tool_id: str, port: int, pid: int, title: str = "") -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO tools(tool_id, port, pid, title, updated_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(tool_id) DO UPDATE SET port=excluded.port, pid=excluded.pid, "
+                "title=excluded.title, updated_at=excluded.updated_at",
+                (tool_id, int(port or 0), int(pid or 0), title or tool_id, _now()),
+            )
+            conn.commit()
+
+    def unregister_tool(self, tool_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM tools WHERE tool_id=?", (tool_id,))
+            conn.execute("DELETE FROM ports WHERE tool_id=?", (tool_id,))
+            conn.commit()
+
+    def list_tools(self):
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM tools ORDER BY tool_id").fetchall()
+            result = []
+            stale = []
+            for row in rows:
+                alive = _pid_alive(row["pid"])
+                if not alive:
+                    stale.append(row["tool_id"])
+                result.append(
+                    {
+                        "tool_id": row["tool_id"],
+                        "title": row["title"],
+                        "port": row["port"],
+                        "pid": row["pid"],
+                        "updated_at": row["updated_at"],
+                        "alive": alive,
+                    }
+                )
+            for tool_id in stale:
+                conn.execute("DELETE FROM tools WHERE tool_id=?", (tool_id,))
+            if stale:
+                conn.commit()
+            return [r for r in result if r["alive"]]
+
+
+def create_app(state: LocalCoreState) -> Flask:
+    web_dir = str(state.web_dir)
+    app = Flask(__name__, static_folder=None)
+    try:
+        app.json.ensure_ascii = False
+    except Exception:
+        pass
+
+    @app.after_request
+    def _no_cache(resp):
+        if request.path.startswith("/api/"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.route("/")
+    def index():
+        from flask import send_from_directory
+
+        return send_from_directory(web_dir, "index.html")
+
+    @app.route("/favicon.ico")
+    def favicon():
+        from flask import send_from_directory
+
+        for name in ("favicon.ico", "logo.ico"):
+            if (Path(web_dir) / name).exists():
+                return send_from_directory(web_dir, name)
+        return ("", 404)
+
+    @app.route("/health")
+    def health():
+        user = state._fallback_user()
+        link = state.cloud_link
+        return jsonify(
+            {
+                "status": "ok",
+                "ok": True,
+                "service": "easycore-local",
+                "version": APP_VERSION,
+                "port": state.port,
+                "pid": os.getpid(),
+                "tools": len(state.list_tools()),
+                "cloud_base": state._cloud_base(),
+                "logged_in": not bool(user.get("is_guest", True)),
+                "cloud_connected": state._cloud_connected,
+                "cloud_link_connected": bool(link and link.connected),
+                "cloud_link_heartbeats": int(link.heartbeats) if link else 0,
+                "cloud_link_requests_via_ws": int(link.requests_via_ws) if link else 0,
+                "cloud_link_http_fallbacks": int(link.http_fallbacks) if link else 0,
+            }
+        )
+
+    @app.route("/api/user/info")
+    def user_info():
+        user = state.get_user()
+        return jsonify({"success": True, "user": user})
+
+    @app.route("/api/user")
+    def user():
+        return jsonify(state.get_user())
+
+    @app.route("/api/cloud/login")
+    def cloud_login():
+        try:
+            return redirect(state.cloud_login_url())
+        except Exception as exc:  # noqa: BLE001
+            return redirect("/?error=" + quote(f"无法发起云端登录：{exc}"))
+
+    @app.route("/api/cloud/auth/callback")
+    def cloud_auth_callback():
+        code = request.args.get("code") or ""
+        state_value = request.args.get("state") or ""
+        try:
+            state.complete_cloud_login(code, state_value)
+            return redirect("/?login=success")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("云端登录回调失败: %s", exc)
+            return redirect("/?error=" + quote(str(exc)))
+
+    @app.route("/api/cloud/link")
+    def cloud_link_status():
+        link = state.cloud_link
+        data = link.status() if link else {"connected": False}
+        data["user"] = state.get_user()
+        return jsonify({"success": True, **data})
+
+    @app.route("/api/cloud/session")
+    def cloud_session():
+        sess = state.get_cloud_session()
+        if not sess:
+            return jsonify({"success": False, "error": "云端会话不可用"})
+        return jsonify(
+            {
+                "success": True,
+                "cookie_name": sess["cookie_name"],
+                "session_id": sess["session_id"],
+                "user": sess.get("user"),
+            }
+        )
+
+    @app.route("/api/cloud/forward", methods=["POST"])
+    def cloud_forward():
+        body_req = request.get_json(silent=True) or {}
+        method = str(body_req.get("method") or "GET").upper()
+        path = str(body_req.get("path") or "")
+        query = str(body_req.get("query") or "")
+        headers = body_req.get("headers") if isinstance(body_req.get("headers"), dict) else {}
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            return jsonify({"success": False, "error": "method not allowed"}), 405
+        if (
+            not path.startswith("/api/")
+            or ".." in path
+            or "://" in path
+            or path.startswith("/api/cloud/")
+            or path.startswith("/api/desktop")
+        ):
+            return jsonify({"success": False, "error": "path not allowed"}), 403
+        try:
+            raw_body = body_req.get("body_b64") or ""
+            body = base64.b64decode(raw_body) if raw_body else b""
+        except Exception:
+            return jsonify({"success": False, "error": "bad body"}), 400
+        try:
+            result = state.cloud_forward(method, path, query, headers, body)
+        except TimeoutError:
+            return jsonify({"success": False, "error": "云端请求超时(30s)"}), 504
+        except Exception as exc:  # noqa: BLE001
+            log.warning("云端转发失败 %s %s: %s", method, path, exc)
+            return jsonify({"success": False, "error": f"云端请求失败: {exc}"}), 502
+        return jsonify(
+            {
+                "success": True,
+                "status": int(result.get("status") or 502),
+                "headers": result.get("headers") or {},
+                "body_b64": base64.b64encode(result.get("body") or b"").decode("ascii"),
+            }
+        )
+
+    @app.route("/api/logout", methods=["POST"])
+    @app.route("/api/auth/logout", methods=["POST"])
+    def logout():
+        state.cloud_logout()
+        return jsonify({"success": True})
+
+    @app.route("/api/ports/allocate", methods=["POST"])
+    def ports_allocate():
+        body = request.get_json(silent=True) or {}
+        tool_id = str(body.get("tool_id") or "unknown")
+        try:
+            port = state.allocate_port(tool_id)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": str(exc)}), 500
+        return jsonify({"success": True, "port": port})
+
+    @app.route("/api/ports/release", methods=["POST"])
+    def ports_release():
+        body = request.get_json(silent=True) or {}
+        state.release_port(body.get("port"), body.get("tool_id"))
+        return jsonify({"success": True})
+
+    @app.route("/api/tools/register", methods=["POST"])
+    def tools_register():
+        body = request.get_json(silent=True) or {}
+        state.register_tool(
+            str(body.get("tool_id") or "unknown"),
+            int(body.get("port") or 0),
+            int(body.get("pid") or 0),
+            str(body.get("title") or ""),
+        )
+        return jsonify({"success": True})
+
+    @app.route("/api/tools/unregister", methods=["POST"])
+    def tools_unregister():
+        body = request.get_json(silent=True) or {}
+        state.unregister_tool(str(body.get("tool_id") or ""))
+        return jsonify({"success": True})
+
+    @app.route("/api/tools", methods=["GET"])
+    def tools_list():
+        return jsonify({"success": True, "tools": state.list_tools()})
+
+    @app.route("/api/shutdown", methods=["POST"])
+    def shutdown():
+        return jsonify({"success": True, "message": "EasyCore 本地服务即将退出"})
+
+    return app

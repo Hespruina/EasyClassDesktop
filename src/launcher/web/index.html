@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EasyClass 课易</title>
+<style>
+:root{
+  --bg:#0f1419; --surface:#161d24; --surface-2:#1c242d; --surface-3:#232e39;
+  --border:#29333e; --border-strong:#3b4854;
+  --text:#e7edf3; --text-muted:#93a1b0; --text-faint:#7e8b98;
+  --accent:#45f3ff; --accent-ink:#062329; --accent-tint:rgba(69,243,255,.10); --accent-line:rgba(69,243,255,.42);
+  --success:#46b17b; --success-tint:rgba(70,177,123,.12);
+  --warning:#d9a441; --warning-tint:rgba(217,164,65,.12);
+  --danger:#e5655f; --danger-tint:rgba(229,101,95,.10);
+  --r-sm:4px; --r:8px; --r-lg:8px; --r-modal:16px;
+  --shadow:0 16px 40px rgba(0,0,0,.5);
+  --ease:cubic-bezier(.16,1,.3,1);
+  --font-ui:'Noto Sans SC',-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --font-mono:'SFMono-Regular',Consolas,monospace;
+}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{font-family:var(--font-ui);font-size:14px;line-height:1.6;color:var(--text);background:var(--bg);overflow-x:hidden}
+::selection{background:rgba(69,243,255,.28);color:#fff}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{font-family:inherit;cursor:pointer}
+a{color:var(--accent);text-decoration:none}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:4px}
+
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 28px;background:rgba(22,29,36,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand-mark{width:36px;height:36px;border-radius:var(--r);background:var(--accent);color:var(--accent-ink);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px;flex-shrink:0}
+.brand-title{font-size:17px;font-weight:600;letter-spacing:.2px;line-height:1.3}
+.brand-sub{font-size:12px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top-right{display:flex;align-items:center;gap:14px;flex-shrink:0}
+.svc{display:flex;align-items:center;gap:12px;font-size:11.5px;color:var(--text-faint)}
+.svc-item{display:inline-flex;align-items:center;gap:5px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--border-strong);transition:.3s}
+.dot.ok{background:var(--success)}
+.svc-item.off{color:var(--text-faint)}
+.svc-item.off .dot{background:var(--danger)}
+
+.account-chip{display:inline-flex;align-items:center;gap:9px;height:38px;padding:0 14px 0 6px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);transition:.15s}
+.account-chip:hover{border-color:var(--accent-line);background:var(--surface-3)}
+.account-avatar{width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;background:var(--accent-tint);color:var(--accent);border:1px solid var(--accent-line)}
+.account-chip.guest .account-avatar{background:var(--warning-tint);color:var(--warning);border-color:rgba(217,164,65,.35)}
+.account-name{font-size:12.5px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.account-sub{font-size:11px;color:var(--text-faint)}
+.account-btn{height:38px;padding:0 16px;border-radius:var(--r-sm);background:var(--accent);border:none;color:var(--accent-ink);font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:8px}
+.account-btn:hover{filter:brightness(1.06)}
+
+.main{max-width:1180px;margin:0 auto;padding:30px 28px 56px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:20px}
+.page-title{font-size:22px;font-weight:600;letter-spacing:.2px}
+.page-sub{font-size:12.5px;color:var(--text-muted);margin-top:3px}
+.page-head-actions{display:flex;gap:8px;align-items:center}
+.hint-chip{font-size:11.5px;color:var(--text-faint);background:var(--surface-2);border:1px solid var(--border);border-radius:999px;padding:4px 11px;font-family:var(--font-mono);max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.banner{display:none;align-items:center;justify-content:space-between;gap:14px;background:var(--danger-tint);border:1px solid rgba(229,101,95,.35);color:#f19a95;border-radius:var(--r);padding:12px 16px;font-size:12.5px;margin-bottom:18px}
+.banner.show{display:flex}
+.banner strong{font-weight:600}
+.banner code{font-family:var(--font-mono);font-size:11.5px;color:#ffc7c3}
+
+.section-head{display:flex;align-items:center;justify-content:space-between;margin:8px 0 12px}
+.section-title{font-size:13px;font-weight:600;color:var(--text-muted);letter-spacing:.6px;text-transform:uppercase}
+.section-count{font-size:11.5px;color:var(--text-faint);font-family:var(--font-mono)}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:18px;display:flex;flex-direction:column;gap:14px;transition:border-color .2s,transform .2s var(--ease)}
+.card:hover{border-color:var(--border-strong)}
+.card-top{display:flex;gap:14px;align-items:flex-start}
+.app-icon{width:52px;height:52px;border-radius:var(--r);background:linear-gradient(145deg,var(--surface-3),var(--surface-2));border:1px solid var(--border-strong);display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;color:var(--accent);flex-shrink:0;overflow:hidden}
+.app-icon img{width:100%;height:100%;object-fit:cover}
+.app-name-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.app-name{font-size:16px;font-weight:600;line-height:1.35}
+.version-pill{font-size:11px;font-family:var(--font-mono);color:var(--text-muted);background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-sm);padding:1px 7px}
+.badge{display:inline-flex;align-items:center;font-size:11px;padding:1px 8px;border-radius:var(--r-sm)}
+.badge.installed{background:var(--success-tint);color:var(--success);border:1px solid rgba(70,177,123,.35)}
+.badge.running{background:var(--accent-tint);color:var(--accent);border:1px solid var(--accent-line)}
+.app-desc{font-size:12.5px;color:var(--text-muted);margin-top:4px;line-height:1.65;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.app-meta{font-size:11.5px;color:var(--text-faint);margin-top:5px;font-family:var(--font-mono)}
+.card-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:auto}
+.card-foot-left{font-size:11.5px;color:var(--text-faint);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-actions{display:flex;gap:8px;flex-shrink:0}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 16px;border-radius:var(--r-sm);border:1px solid transparent;font-size:13px;font-weight:500;transition:.15s;white-space:nowrap}
+.btn-primary{background:var(--accent);color:var(--accent-ink)}
+.btn-primary:hover{filter:brightness(1.06)}
+.btn-ghost{background:var(--surface-2);border-color:var(--border);color:var(--text)}
+.btn-ghost:hover{border-color:var(--border-strong);background:var(--surface-3)}
+.btn-danger{background:var(--danger-tint);border-color:rgba(229,101,95,.3);color:var(--danger)}
+.btn-danger:hover{background:rgba(229,101,95,.18)}
+.btn:disabled{opacity:.6;cursor:not-allowed}
+.btn-sm{height:30px;padding:0 12px;font-size:12.5px}
+.spinner{width:13px;height:13px;border:2px solid rgba(6,35,41,.25);border-top-color:var(--accent-ink);border-radius:50%;animation:spin .7s linear infinite;display:none}
+.btn.loading .spinner{display:inline-block}
+.btn-ghost .spinner,.btn-danger .spinner{border-color:rgba(231,237,243,.22);border-top-color:var(--text)}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+.progress-box{background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r);padding:11px 12px}
+.progress-line{display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-bottom:7px;gap:10px}
+.progress-msg{color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.progress-pct{color:var(--accent);font-family:var(--font-mono);font-size:12px;flex-shrink:0}
+.progress-track{height:5px;border-radius:3px;background:var(--surface-3);overflow:hidden}
+.progress-fill{height:100%;width:0;border-radius:3px;background:var(--accent);transition:width .2s linear}
+.progress-box.error .progress-fill{background:var(--danger)}
+.progress-box.error .progress-pct{color:var(--danger)}
+
+.empty{padding:44px 20px;text-align:center;color:var(--text-muted);border:1px dashed var(--border);border-radius:var(--r);font-size:13px}
+.empty small{display:block;margin-top:6px;color:var(--text-faint);font-size:12px}
+.footer{margin-top:34px;display:flex;justify-content:space-between;gap:16px;font-size:11.5px;color:var(--text-faint);font-family:var(--font-mono)}
+.skeleton{animation:pulse 1.2s ease-in-out infinite;opacity:.55}
+@keyframes pulse{0%,100%{opacity:.45}50%{opacity:.8}}
+
+.toast-wrap{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:50}
+.toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--text);border-radius:var(--r);padding:10px 16px;font-size:12.5px;box-shadow:var(--shadow);animation:toast-in .25s var(--ease);max-width:360px}
+.toast.ok{border-color:rgba(70,177,123,.45)}
+.toast.err{border-color:rgba(229,101,95,.5)}
+@keyframes toast-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">易</div>
+    <div>
+      <div class="brand-title">EasyClass 课易</div>
+      <div class="brand-sub">桌面应用中心 · 账号、窗口与应用统一管理</div>
+    </div>
+  </div>
+  <div class="top-right">
+    <div class="svc" id="svcRow">
+      <span class="svc-item" data-svc="launcher"><span class="dot"></span>Launcher</span>
+      <span class="svc-item" data-svc="webview"><span class="dot"></span>WebView</span>
+      <span class="svc-item" data-svc="easycore"><span class="dot"></span>EasyCore</span>
+      <span class="svc-item" data-svc="widgets"><span class="dot"></span>Widgets</span>
+    </div>
+    <button class="account-chip guest" id="accountChip" title="点击打开 EasyCore 账户中心">
+      <span class="account-avatar" id="accountAvatar">游</span>
+      <span style="text-align:left">
+        <div class="account-name" id="accountName">游客</div>
+        <div class="account-sub" id="accountSub">未登录</div>
+      </span>
+    </button>
+    <button class="account-btn" id="accountBtn"><span class="spinner"></span><span class="btn-label">登录 / 管理账号</span></button>
+  </div>
+</header>
+
+<main class="main">
+  <div class="page-head">
+    <div>
+      <div class="page-title">应用中心</div>
+      <div class="page-sub">安装、启动和管理你的 EasyClass 桌面应用</div>
+    </div>
+    <div class="page-head-actions">
+      <span class="hint-chip" id="cloudChip">云端 EasyCore</span>
+      <button class="btn btn-ghost btn-sm" id="refreshBtn"><span class="spinner"></span><span class="btn-label">刷新</span></button>
+    </div>
+  </div>
+
+  <div class="banner" id="catalogBanner">
+    <div><strong>无法获取云端应用目录</strong> · <span id="catalogErrorText"></span></div>
+    <button class="btn btn-ghost btn-sm" id="bannerRetry">重试</button>
+  </div>
+
+  <div class="section-head" id="storeHead">
+    <div class="section-title">应用商店</div>
+    <div class="section-count" id="storeCount">-</div>
+  </div>
+  <div class="grid" id="storeGrid">
+    <div class="empty">正在加载应用目录…</div>
+  </div>
+
+  <div id="installedSection" style="display:none">
+    <div class="section-head" style="margin-top:28px">
+      <div class="section-title">已安装 · 本地应用</div>
+    </div>
+    <div class="grid" id="installedGrid"></div>
+  </div>
+
+  <div class="footer">
+    <span>EasyClass Desktop <span id="launcherVersion">v1.0.0</span></span>
+    <span>窗口由 EasyClassWebview · WebView2 提供</span>
+  </div>
+</main>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+(function(){
+  const $ = (id) => document.getElementById(id);
+  let state = null;
+  let task = null;
+  let taskTimer = null;
+  let busyButtons = new Set();
+
+  function toast(text, kind){
+    const el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    el.textContent = text;
+    $('toastWrap').appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition='opacity .25s'; setTimeout(()=>el.remove(), 260); }, 3200);
+  }
+  function fmtSize(bytes){
+    if(!bytes) return '';
+    if(bytes > 1024*1024) return (bytes/1024/1024).toFixed(1) + ' MB';
+    return Math.max(1, Math.round(bytes/1024)) + ' KB';
+  }
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  async function api(path, options){
+    const res = await fetch(path, Object.assign({credentials:'same-origin'}, options || {}));
+    let data = null;
+    try { data = await res.json(); } catch(e) {}
+    return {ok: res.ok, status: res.status, data};
+  }
+
+  function findInstalled(id){
+    return (state && state.installed || []).find(a => a.id.toLowerCase() === String(id).toLowerCase());
+  }
+
+  function renderServices(){
+    if(!state) return;
+    const map = Object.assign({launcher:true}, state.services || {});
+    document.querySelectorAll('.svc-item').forEach(el => {
+      const on = !!map[el.dataset.svc];
+      el.classList.toggle('off', !on);
+      const dot = el.querySelector('.dot');
+      dot.classList.toggle('ok', on);
+    });
+  }
+
+  function renderAccount(){
+    if(!state || !state.account) return;
+    const u = state.account;
+    const guest = !!u.is_guest;
+    const name = u.name || u.username || '游客';
+    $('accountChip').classList.toggle('guest', guest);
+    $('accountAvatar').textContent = name.slice(0,1).toUpperCase();
+    $('accountName').textContent = name;
+    $('accountSub').textContent = guest ? '游客 · 点击登录' : '@' + (u.username || '');
+  }
+
+  function taskFor(packageId){
+    if(!task) return null;
+    if(task.package_id.toLowerCase() !== String(packageId).toLowerCase()) return null;
+    return task;
+  }
+
+  function cardHtml(app, installed, mode){
+    const id = app.id;
+    const t = taskFor(id);
+    const busyKey = mode + ':' + id;
+    const isInstalling = t && t.status === 'running' && t.mode === 'install';
+    const isUninstalling = t && t.status === 'running' && t.mode === 'uninstall';
+    let icon = '';
+    if(installed && installed.icon){
+      icon = `<img src="/api/launcher/app_icon/${encodeURIComponent(id)}?v=${encodeURIComponent(installed.version||'')}" alt="" onerror="this.remove()">`;
+    } else if(app.icon_url){
+      icon = `<img src="${esc(app.icon_url)}" alt="" onerror="this.remove()">`;
+    }
+    const letter = esc((app.name || id).slice(0,1));
+    const installedBadge = installed ? `<span class="badge installed">已安装</span>` : '';
+    const version = app.version ? `<span class="version-pill">v${esc(app.version)}</span>` : '';
+    const metaParts = [];
+    if(app.publisher) metaParts.push(esc(app.publisher));
+    if(app.size) metaParts.push(fmtSize(app.size));
+    const meta = metaParts.join(' · ');
+
+    let progressHtml = '';
+    if(t && (isInstalling || isUninstalling)){
+      const cls = t.status === 'error' ? 'error' : '';
+      progressHtml = `<div class="progress-box ${cls}">
+          <div class="progress-line">
+            <span class="progress-msg">${esc(t.message || (isUninstalling ? '正在卸载…' : '正在安装…'))}</span>
+            <span class="progress-pct">${t.percent != null ? t.percent : 0}%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, Math.min(100, t.percent || 0))}%"></div></div>
+        </div>`;
+    }
+
+    let actions = '';
+    if(isInstalling){
+      actions = `<button class="btn btn-primary btn-sm loading" disabled><span class="spinner"></span><span class="btn-label">安装中</span></button>`;
+    } else if(isUninstalling){
+      actions = `<button class="btn btn-ghost btn-sm loading" disabled><span class="spinner"></span><span class="btn-label">卸载中</span></button>`;
+    } else if(installed){
+      const launchKey = 'launch:' + id;
+      const uninstallKey = 'uninstall:' + id;
+      const ll = busyButtons.has(launchKey) ? ' loading' : '';
+      const ul = busyButtons.has(uninstallKey) ? ' loading' : '';
+      actions = `<button class="btn btn-ghost btn-sm${ul}" data-act="uninstall" data-id="${esc(id)}" ${ul?'disabled':''}><span class="spinner"></span><span class="btn-label">卸载</span></button>
+        <button class="btn btn-primary btn-sm${ll}" data-act="launch" data-id="${esc(id)}" ${ll?'disabled':''}><span class="spinner"></span><span class="btn-label">启动</span></button>`;
+    } else {
+      const installKey = 'install:' + id;
+      const il = busyButtons.has(installKey) ? ' loading' : '';
+      actions = `<button class="btn btn-primary btn-sm${il}" data-act="install" data-id="${esc(id)}" ${il?'disabled':''}><span class="spinner"></span><span class="btn-label">安装</span></button>`;
+    }
+    const runningBadge = t && t.status === 'running' && t.mode === 'install' && !isInstalling ? '' : '';
+
+    return `<div class="card">
+      <div class="card-top">
+        <div class="app-icon">${icon || letter}</div>
+        <div style="min-width:0;flex:1">
+          <div class="app-name-line"><span class="app-name">${esc(app.name || id)}</span>${version}${installedBadge}${runningBadge}</div>
+          <div class="app-desc">${esc(app.description || '暂无描述')}</div>
+          ${meta ? `<div class="app-meta">${meta}</div>` : ''}
+        </div>
+      </div>
+      ${progressHtml}
+      <div class="card-foot">
+        <div class="card-foot-left">${t && t.status === 'error' ? '<span style="color:var(--danger)">' + esc(t.error || '安装失败') + '</span>' : (installed ? '安装位置：apps/' + esc(id) : '来自云端 EasyCore')}</div>
+        <div class="card-actions">${actions}</div>
+      </div>
+    </div>`;
+  }
+
+  function render(){
+    if(!state) return;
+    $('launcherVersion').textContent = 'v' + ((state.launcher && state.launcher.version) || '1.0.0');
+    $('cloudChip').textContent = state.cloud_base || '';
+    renderServices();
+    renderAccount();
+
+    const catalog = state.catalog || [];
+    const installedList = state.installed || [];
+    const catalogIds = new Set(catalog.map(p => String(p.id).toLowerCase()));
+
+    const err = state.catalog_error;
+    $('catalogBanner').classList.toggle('show', !!err);
+    $('catalogErrorText').textContent = err || '';
+    $('storeCount').textContent = catalog.length ? catalog.length + ' 个应用' : '';
+
+    const storeGrid = $('storeGrid');
+    if(catalog.length){
+      storeGrid.innerHTML = catalog.map(p => cardHtml(p, findInstalled(p.id), 'store')).join('');
+    } else if(err){
+      storeGrid.innerHTML = `<div class="empty">暂时无法加载应用目录<small>请确认云端 EasyCore 已部署且可访问，或点击重试</small></div>`;
+    } else {
+      storeGrid.innerHTML = `<div class="empty">云端暂无可用应用<small>部署 EasyCore 包分发目录后在此显示</small></div>`;
+    }
+
+    const extraInstalled = installedList.filter(a => !catalogIds.has(String(a.id).toLowerCase()));
+    $('installedSection').style.display = extraInstalled.length ? '' : 'none';
+    if(extraInstalled.length){
+      $('installedGrid').innerHTML = extraInstalled.map(a => cardHtml(a, a, 'local')).join('');
+    }
+
+    // 本地重绘后恢复任务进度框（避免轮询时闪烁）
+    document.querySelectorAll('[data-act]').forEach(btn => {
+      btn.addEventListener('click', onCardAction);
+    });
+  }
+
+  async function loadState(){
+    try {
+      const r = await api('/api/launcher/state');
+      if(r.ok && r.data){
+        state = r.data;
+        if(state.install_task && state.install_task.status === 'running'){
+          if(!task || task.task_id !== state.install_task.task_id){ task = state.install_task; startTaskPolling(task.task_id); }
+        } else if(state.install_task && (!task || state.install_task.task_id !== task.task_id)){
+          task = state.install_task;
+        }
+        render();
+      }
+    } catch(e) {
+      // 静默等待下一次轮询
+    }
+  }
+
+  function startTaskPolling(taskId){
+    if(taskTimer) clearInterval(taskTimer);
+    taskTimer = setInterval(async () => {
+      try {
+        const r = await api('/api/launcher/install_status?task_id=' + encodeURIComponent(taskId));
+        if(!r.ok || !r.data || !r.data.task) return;
+        const latest = r.data.task;
+        if(!task || latest.task_id !== task.task_id) return;
+        task = latest;
+        if(state) state.install_task = latest;
+        render();
+        if(latest.status !== 'running'){
+          clearInterval(taskTimer);
+          taskTimer = null;
+          if(latest.status === 'success'){
+            toast(latest.mode === 'uninstall' ? '已卸载' : '安装完成，可点击「启动」打开应用', 'ok');
+            await loadState();
+            if(latest.status === 'success') { task = latest; }
+          } else {
+            toast(latest.error || '操作失败', 'err');
+          }
+        }
+      } catch(e) {}
+    }, 200);
+  }
+
+  async function beginTask(mode, packageId){
+    const r = await api('/api/launcher/' + mode, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({package_id: packageId})
+    });
+    if(!r.ok || !r.data || !r.data.ok){
+      toast((r.data && r.data.error) || '操作失败', 'err');
+      return;
+    }
+    task = r.data.task;
+    if(state) state.install_task = task;
+    render();
+    startTaskPolling(task.task_id);
+  }
+
+  async function onCardAction(ev){
+    const btn = ev.currentTarget;
+    const act = btn.dataset.act;
+    const id = btn.dataset.id;
+    if(!act || !id) return;
+    if(act === 'install' || act === 'uninstall'){
+      if(task && task.status === 'running'){ toast('已有任务正在进行中', 'err'); return; }
+      busyButtons.add(act + ':' + id);
+      render();
+      try { await beginTask(act, id); } finally { busyButtons.delete(act + ':' + id); render(); }
+      return;
+    }
+    if(act === 'launch'){
+      const key = 'launch:' + id;
+      busyButtons.add(key); render();
+      try {
+        const r = await api('/api/launcher/launch', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({package_id: id})});
+        if(r.ok && r.data && r.data.ok){ toast('正在启动…', 'ok'); }
+        else { toast((r.data && r.data.error) || '启动失败', 'err'); }
+      } catch(e) { toast('启动失败', 'err'); }
+      finally { busyButtons.delete(key); render(); }
+    }
+  }
+
+  async function openAccount(){
+    const btn = $('accountBtn');
+    btn.classList.add('loading'); btn.disabled = true;
+    try {
+      const r = await api('/api/launcher/account/open', {method:'POST'});
+      if(r.ok && r.data && r.data.ok){ toast('已打开 EasyCore 账户中心窗口', 'ok'); }
+      else { toast((r.data && r.data.error) || '无法打开账户中心', 'err'); }
+    } catch(e) { toast('无法打开账户中心', 'err'); }
+    finally { btn.classList.remove('loading'); btn.disabled = false; }
+  }
+
+  $('accountBtn').addEventListener('click', openAccount);
+  $('accountChip').addEventListener('click', openAccount);
+
+  $('refreshBtn').addEventListener('click', async () => {
+    const btn = $('refreshBtn');
+    btn.classList.add('loading'); btn.disabled = true;
+    try {
+      await api('/api/launcher/refresh', {method:'POST'});
+      await loadState();
+      toast('已刷新', 'ok');
+    } catch(e) { toast('刷新失败', 'err'); }
+    finally { btn.classList.remove('loading'); btn.disabled = false; }
+  });
+  $('bannerRetry').addEventListener('click', () => $('refreshBtn').click());
+
+  // 初始化
+  loadState();
+  setInterval(async () => {
+    if(task && task.status === 'running') return;
+    await loadState();
+  }, 4000);
+})();
+</script>
+</body>
+</html>
