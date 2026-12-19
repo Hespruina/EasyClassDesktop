@@ -467,4 +467,22 @@ def kill_runtime_services(exclude=()) -> int:
             paths.runtime_file(name).unlink(missing_ok=True)
         except Exception:
             pass
+    # 应用后端进程（runtime/backend_<appid>.json）兜底清理
+    try:
+        for rf in paths.runtime_dir().glob("backend_*.json"):
+            info = paths.read_json(rf, None)
+            if isinstance(info, dict):
+                try:
+                    pid = int(info.get("pid") or 0)
+                except Exception:
+                    pid = 0
+                if pid > 0 and pid not in skip and _pid_alive(pid):
+                    kill_pid(pid)
+                    killed += 1
+            try:
+                rf.unlink(missing_ok=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
     return killed

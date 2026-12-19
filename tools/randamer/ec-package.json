@@ -6,6 +6,7 @@
   "description": "免费好用的课堂随机点名工具，支持本地名单、云名单、分组抽选与手机端远程控制。",
   "publisher": "EasyClass",
   "entry": "Randamer.exe",
+  "backend": "backend/RandamerBackend.exe",
   "icon": "logo.png",
   "shortcut_icon": "logo.ico",
   "shortcut_name": "易点名",

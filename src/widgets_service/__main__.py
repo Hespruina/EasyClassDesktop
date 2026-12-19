@@ -16,6 +16,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QSystemTrayIcon
 
 from easyclass_sdk import ipc, launcher, lifecycle, log as log_mod, paths, process, supervision
+from widgets_service.flodot.controller import FloDotController
 
 log = logging.getLogger("widgets_service")
 
@@ -74,6 +75,7 @@ def _scan_apps():
                 "icon": str(manifest.get("icon") or ""),
                 "shortcut_icon": str(manifest.get("shortcut_icon") or ""),
                 "entry": str(manifest.get("entry") or ""),
+                "backend": str(manifest.get("backend") or ""),
                 "install_dir": str(d),
             }
         )
@@ -140,11 +142,19 @@ class WidgetsApp:
         self.tray = QSystemTrayIcon(self.icon, self.app)
         self.tray.setToolTip("EasyClass 课易")
         self.menu = QMenu()
+        self._flodot_submenu = None
+        self.flodot = None
         self.menu.aboutToShow.connect(self._rebuild_menu)
         self._rebuild_menu()
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+        try:
+            self.flodot = FloDotController(self.app, self.tray)
+        except Exception:
+            log.exception("初始化 FloDot 控制器失败")
+            self.flodot = None
 
         self.timer = QTimer()
         self.timer.timeout.connect(self._drain_tasks)
@@ -155,6 +165,12 @@ class WidgetsApp:
         self.menu.clear()
         for action in old_actions:
             action.deleteLater()
+        if self._flodot_submenu is not None:
+            try:
+                self._flodot_submenu.deleteLater()
+            except Exception:
+                pass
+            self._flodot_submenu = None
         act_open = QAction(self.icon, "课易", self.menu)
         act_open.triggered.connect(lambda: self._call_launcher_async("launcher.show"))
         self.menu.addAction(act_open)
@@ -172,10 +188,50 @@ class WidgetsApp:
                     lambda checked=False, pid=package_id: self._launch_app_async(pid)
                 )
                 self.menu.addAction(action)
+        if self.flodot is not None:
+            submenu = QMenu("易点 FloDot", self.menu)
+            act_show = QAction("显示悬浮球", submenu)
+            act_show.setCheckable(True)
+            try:
+                act_show.setChecked(self.flodot.is_enabled())
+            except Exception:
+                log.exception("读取 FloDot 显隐状态失败")
+            act_show.triggered.connect(
+                lambda checked=False: self._set_flodot_enabled(bool(checked))
+            )
+            submenu.addAction(act_show)
+            act_settings = QAction("打开设置", submenu)
+            act_settings.triggered.connect(lambda checked=False: self._open_flodot_settings())
+            submenu.addAction(act_settings)
+            self._flodot_submenu = submenu
+            self.menu.addMenu(submenu)
         self.menu.addSeparator()
         act_quit = QAction("退出 EasyClass", self.menu)
         act_quit.triggered.connect(self._quit_all)
         self.menu.addAction(act_quit)
+
+    def _set_flodot_enabled(self, enabled: bool):
+        if self.flodot is None:
+            return
+        try:
+            self.flodot.set_enabled(bool(enabled))
+        except Exception:
+            log.exception("切换易点悬浮球显隐失败")
+
+    def _open_flodot_settings(self):
+        if self.flodot is None:
+            return
+        try:
+            self.flodot.open_settings()
+        except Exception:
+            log.exception("打开易点设置失败")
+
+    def _shutdown_flodot(self):
+        if getattr(self, "flodot", None) is not None:
+            try:
+                self.flodot.shutdown()
+            except Exception:
+                log.exception("关闭 FloDot 失败")
 
     def _launch_app_async(self, package_id: str):
         def _work():
@@ -240,6 +296,18 @@ class WidgetsApp:
                 task.event.set()
 
     def _execute(self, method, params):
+        if method.startswith("flodot."):
+            if self.flodot is None:
+                raise ValueError("FloDot 控制器未初始化")
+            if method == "flodot.get_config":
+                return self.flodot.get_config()
+            if method == "flodot.apply_config":
+                return self.flodot.apply_config(params)
+            if method == "flodot.preview_reveal":
+                return self.flodot.preview_reveal(params)
+            if method == "flodot.list_fonts":
+                return self.flodot.list_fonts(params)
+            raise ValueError(f"未知方法: {method}")
         if method == "notify":
             title = str(params.get("title") or "EasyClass")
             message = str(params.get("message") or "")
@@ -274,9 +342,11 @@ class WidgetsApp:
             self.floating.hide()
             return {"ok": True}
         if method == "quit":
+            self._shutdown_flodot()
             QTimer.singleShot(200, self.app.quit)
             return {"ok": True}
         if method == "__ui_quit__":
+            self._shutdown_flodot()
             self.app.quit()
             return {"ok": True}
         raise ValueError(f"未知方法: {method}")
@@ -324,6 +394,7 @@ def main() -> int:
     try:
         return widgets.run()
     finally:
+        widgets._shutdown_flodot()
         try:
             supervision.stop_all()
         except Exception:

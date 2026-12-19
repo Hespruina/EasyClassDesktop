@@ -185,6 +185,7 @@ a{color:var(--accent);text-decoration:none}
     }
     const letter = esc((app.name || id).slice(0,1));
     const version = app.version ? `<span class="version-pill">v${esc(app.version)}</span>` : '';
+    const builtinPill = app.builtin ? '<span class="version-pill">内置</span>' : '';
     const metaParts = [];
     if(app.publisher) metaParts.push(esc(app.publisher));
     const meta = metaParts.join(' · ');
@@ -211,7 +212,8 @@ a{color:var(--accent);text-decoration:none}
       const uninstallKey = 'uninstall:' + id;
       const ll = busyButtons.has(launchKey) ? ' loading' : '';
       const ul = busyButtons.has(uninstallKey) ? ' loading' : '';
-      actions = `<button class="btn btn-ghost btn-sm${ul}" data-act="uninstall" data-id="${esc(id)}" ${ul?'disabled':''}><span class="spinner"></span><span class="btn-label">卸载</span></button>
+      const uninstallBtn = app.builtin ? '' : `<button class="btn btn-ghost btn-sm${ul}" data-act="uninstall" data-id="${esc(id)}" ${ul?'disabled':''}><span class="spinner"></span><span class="btn-label">卸载</span></button>`;
+      actions = `${uninstallBtn}
         <button class="btn btn-primary btn-sm${ll}" data-act="launch" data-id="${esc(id)}" ${ll?'disabled':''}><span class="spinner"></span><span class="btn-label">启动</span></button>`;
     }
 
@@ -220,6 +222,8 @@ a{color:var(--accent);text-decoration:none}
       footLeft = '<span style="color:var(--danger)">' + esc(t.error || '操作失败') + '</span>';
     } else if(t && t.status === 'cancelled'){
       footLeft = '<span style="color:var(--text-muted)">' + esc(t.message || '已中止并清理') + '</span>';
+    } else if(app.builtin){
+      footLeft = '<span style="color:var(--text-muted)">内置应用 · 随客户端自带</span>';
     } else {
       footLeft = '安装位置：apps/' + esc(id);
     }
@@ -228,7 +232,7 @@ a{color:var(--accent);text-decoration:none}
       <div class="card-top">
         <div class="app-icon">${icon || letter}</div>
         <div style="min-width:0;flex:1">
-          <div class="app-name-line"><span class="app-name">${esc(app.name || id)}</span>${version}</div>
+          <div class="app-name-line"><span class="app-name">${esc(app.name || id)}</span>${version}${builtinPill}</div>
           <div class="app-desc">${esc(app.description || '暂无描述')}</div>
           ${meta ? `<div class="app-meta">${meta}</div>` : ''}
         </div>

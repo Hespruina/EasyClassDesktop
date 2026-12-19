@@ -5,6 +5,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -64,6 +65,8 @@ def _scan_installed():
                 "shortcut_name": str(manifest.get("shortcut_name") or manifest.get("name") or d.name),
                 "icon": str(manifest.get("icon") or ""),
                 "publisher": str(manifest.get("publisher") or ""),
+                "backend": str(manifest.get("backend") or ""),
+                "builtin": bool(manifest.get("builtin")),
             }
         )
     return out
@@ -85,6 +88,9 @@ class LauncherService:
         self.main_window_requested = False
         self._pm_proc = None
         self._shutting_down = False
+        self._backend_spawn_lock = threading.Lock()
+        self._backend_failures = {}
+        self._backend_next_try = {}
         self._webview_session = None
         self.ws_hub = WsHub()
         self._account_cache = {
@@ -102,6 +108,7 @@ class LauncherService:
         self._ensure_ipc()
         supervision.start_watchdog("launcher")
         threading.Thread(target=self._watch_apps_loop, name="launcher-watch-apps", daemon=True).start()
+        threading.Thread(target=self._watch_backends_loop, name="launcher-watch-backends", daemon=True).start()
         threading.Thread(target=self._watch_account_loop, name="launcher-watch-account", daemon=True).start()
         self._webview_session = WebviewSession(
             LAUNCHER_TOOL_ID,
@@ -350,6 +357,12 @@ class LauncherService:
             if not ok:
                 raise ipc.IpcError(err or "启动失败")
             return {"ok": True}
+        if method == "apps.list":
+            return {"ok": True, "apps": self._installed_apps()}
+        if method == "backends.list":
+            return {"ok": True, "backends": self._installed_backends()}
+        if method == "backends.ensure":
+            return self.backends_ensure(str(params.get("app_id") or ""))
         if method == "shutdown":
             threading.Thread(target=self._shutdown_guarded, name="launcher-shutdown", daemon=True).start()
             return {"ok": True}
@@ -607,6 +620,225 @@ class LauncherService:
             except Exception:
                 log.exception("Launcher 本地应用监听异常")
 
+    # ---------- 应用后端进程（BackendService）发现与监管 ----------
+    @staticmethod
+    def _backend_runtime_name(app_id: str) -> str:
+        return "backend_" + str(app_id or "").strip().lower()
+
+    @staticmethod
+    def _backend_ping(info) -> bool:
+        try:
+            if not isinstance(info, dict):
+                return False
+            port = int(info.get("port") or 0)
+            if port <= 0:
+                return False
+            pid = int(info.get("pid") or 0)
+            if pid > 0 and not process.pid_alive(pid):
+                return False
+            res = ipc.rpc_call(port, "ping", {}, timeout=1.5)
+            return isinstance(res, dict) and bool(res.get("ok", True))
+        except Exception:
+            return False
+
+    def _backend_info(self, app_id: str):
+        runtime_name = self._backend_runtime_name(app_id)
+        info = paths.read_runtime(runtime_name) or {}
+        alive = self._backend_ping(info) if info else False
+        return runtime_name, info, alive
+
+    @staticmethod
+    def _backend_entry_path(app: dict):
+        rel = str(app.get("backend") or "").strip()
+        if not rel:
+            return None
+        return (Path(app["install_dir"]) / rel).resolve()
+
+    @staticmethod
+    def _kill_backend_info(info) -> None:
+        try:
+            pid = int((info or {}).get("pid") or 0)
+        except Exception:
+            pid = 0
+        if pid > 0 and pid != os.getpid() and process.pid_alive(pid):
+            process.kill_pid(pid)
+            process.wait_pid_exit(pid, 2.0)
+
+    def _spawn_backend(self, app: dict):
+        entry = self._backend_entry_path(app)
+        if entry is None:
+            return False, "未声明后端"
+        if not entry.exists():
+            return False, f"后端入口不存在: {entry}"
+        try:
+            proc = process.spawn_detached(
+                entry,
+                [],
+                cwd=entry.parent,
+                env=paths.source_env(),
+                log_name=f"backend_{app['id']}",
+            )
+            log.info("已启动应用后端 %s（PID=%s）: %s", app["id"], proc.pid, entry)
+            return True, None
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+
+    def _installed_apps(self):
+        return [
+            {
+                "id": a["id"],
+                "name": a["name"],
+                "version": a.get("version", ""),
+                "description": a.get("description", ""),
+                "entry": a.get("entry", ""),
+                "shortcut_name": a.get("shortcut_name", ""),
+                "icon": a.get("icon", ""),
+                "publisher": a.get("publisher", ""),
+                "backend": a.get("backend", ""),
+                "builtin": bool(a.get("builtin")),
+            }
+            for a in _scan_installed()
+        ]
+
+    def _installed_backends(self):
+        out = []
+        for app in _scan_installed():
+            entry_rel = str(app.get("backend") or "").strip()
+            if not entry_rel:
+                continue
+            runtime_name, info, alive = self._backend_info(app["id"])
+            out.append(
+                {
+                    "app_id": app["id"],
+                    "app_name": app["name"],
+                    "package_id": app["id"],
+                    "entry": entry_rel,
+                    "runtime_name": runtime_name,
+                    "port": int(info.get("port") or 0) if info else None,
+                    "pid": int(info.get("pid") or 0) if info and info.get("pid") else None,
+                    "alive": bool(alive),
+                }
+            )
+        return out
+
+    def backends_ensure(self, app_id: str):
+        if self._shutting_down or lifecycle.is_shutting_down():
+            raise ipc.IpcError("EasyClass 正在退出")
+        target = str(app_id or "").strip()
+        apps = {a["id"].lower(): a for a in _scan_installed()}
+        app = apps.get(target.lower())
+        if not app:
+            raise ipc.IpcError(f"应用未安装: {target}")
+        if not str(app.get("backend") or "").strip():
+            raise ipc.IpcError(f"应用未声明后端: {target}")
+        runtime_name, info, alive = self._backend_info(app["id"])
+        if not alive:
+            if info:
+                try:
+                    paths.runtime_file(runtime_name).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self._kill_backend_info(info)
+            with self._backend_spawn_lock:
+                _, _, alive2 = self._backend_info(app["id"])
+                if not alive2:
+                    ok, err = self._spawn_backend(app)
+                    if not ok:
+                        raise ipc.IpcError(err or "启动后端失败")
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            if self._shutting_down or lifecycle.is_shutting_down():
+                raise ipc.IpcError("EasyClass 正在退出")
+            _, info, alive = self._backend_info(app["id"])
+            if alive:
+                return {
+                    "ok": True,
+                    "app_id": app["id"],
+                    "port": int(info.get("port") or 0),
+                    "pid": int(info.get("pid") or 0),
+                }
+            time.sleep(0.25)
+        raise ipc.IpcError(f"应用后端启动超时: {app['id']}")
+
+    def _watch_backends_loop(self):
+        unhealthy = {}
+        while not self._stop.wait(1.5):
+            try:
+                if lifecycle.is_shutting_down():
+                    unhealthy.clear()
+                    continue
+                installed = _scan_installed()
+                declared = {
+                    a["id"]: a for a in installed if str(a.get("backend") or "").strip()
+                }
+                # 清理已卸载应用的后端进程与 runtime
+                try:
+                    for rf in paths.runtime_dir().glob("backend_*.json"):
+                        info = paths.read_json(rf, None)
+                        if not isinstance(info, dict):
+                            continue
+                        app_id = str(info.get("app_id") or "").strip()
+                        if not app_id:
+                            continue
+                        if app_id not in declared:
+                            self._kill_backend_info(info)
+                            try:
+                                rf.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            self._backend_failures.pop(app_id, None)
+                            self._backend_next_try.pop(app_id, None)
+                            unhealthy.pop(app_id, None)
+                            log.info("已清理已卸载应用后端: %s", app_id)
+                except Exception:
+                    log.exception("清理已卸载应用后端失败")
+
+                for app_id, app in declared.items():
+                    runtime_name, info, alive = self._backend_info(app_id)
+                    if alive:
+                        unhealthy.pop(app_id, None)
+                        self._backend_failures.pop(app_id, None)
+                        self._backend_next_try.pop(app_id, None)
+                        continue
+                    try:
+                        pid = int((info or {}).get("pid") or 0)
+                    except Exception:
+                        pid = 0
+                    dead = pid <= 0 or not process.pid_alive(pid)
+                    if not dead:
+                        cnt = unhealthy.get(app_id, 0) + 1
+                        unhealthy[app_id] = cnt
+                        if cnt < 2:
+                            continue
+                    unhealthy.pop(app_id, None)
+                    now = time.time()
+                    next_try = self._backend_next_try.get(app_id, 0.0)
+                    if next_try and now < next_try:
+                        continue
+                    if not dead:
+                        self._kill_backend_info(info)
+                    try:
+                        paths.runtime_file(runtime_name).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    with self._backend_spawn_lock:
+                        _, _, alive2 = self._backend_info(app_id)
+                        if alive2:
+                            continue
+                        ok, err = self._spawn_backend(app)
+                    if not ok:
+                        fails = self._backend_failures.get(app_id, 0) + 1
+                        self._backend_failures[app_id] = fails
+                        delay = min(30.0, float(2 ** min(fails, 4)))
+                        self._backend_next_try[app_id] = time.time() + delay
+                        log.warning("启动应用后端 %s 失败（%s），%.0fs 后重试", app_id, err, delay)
+                    else:
+                        self._backend_failures.pop(app_id, None)
+                        # 刚拉起时给后端留出写 runtime 的时间
+                        self._backend_next_try[app_id] = time.time() + 2.5
+            except Exception:
+                log.exception("Launcher 应用后端巡检异常")
+
     def _watch_account_loop(self):
         """监听账号状态变化，变化时通过 WebSocket 立即推送。"""
         last_key = None
@@ -634,9 +866,13 @@ class LauncherService:
             current = self.install_task
             if current and current.get("status") == "running":
                 return False, {"message": "已有安装任务正在进行中，请稍候"}
-            installed_before = any(
-                a["id"].lower() == package_id.lower() for a in _scan_installed()
+            installed_list = _scan_installed()
+            target_app = next(
+                (a for a in installed_list if a["id"].lower() == package_id.lower()), None
             )
+            if mode == "uninstall" and target_app and target_app.get("builtin"):
+                return False, {"message": "内置应用不可卸载"}
+            installed_before = target_app is not None
             task = {
                 "task_id": uuid.uuid4().hex[:12],
                 "mode": mode,
@@ -854,8 +1090,16 @@ class LauncherService:
         if not app:
             return False, "应用未安装"
         entry = Path(app["install_dir"]) / app["entry"]
+        source_entry = None
         if not entry.exists():
-            return False, f"入口文件不存在: {entry}"
+            # 源码直跑模式（human-test 等）：回退到打包入口脚本
+            src_root = paths.source_root()
+            if src_root:
+                dev_entry = src_root / "packaging" / "entries" / f"{app['id']}.py"
+                if dev_entry.is_file():
+                    source_entry = dev_entry
+            if source_entry is None:
+                return False, f"入口文件不存在: {entry}"
         try:
             winfo = paths.read_runtime("webview")
             if winfo and winfo.get("port") and winfo.get("admin_token"):
@@ -872,8 +1116,17 @@ class LauncherService:
         except Exception:
             pass
         try:
-            proc = process.spawn_detached(entry, [], cwd=entry.parent)
-            log.info("已启动应用 %s（PID=%s）: %s", package_id, proc.pid, entry)
+            if source_entry is not None:
+                proc = process.spawn_detached_command(
+                    [sys.executable, str(source_entry)],
+                    cwd=str(paths.source_root()),
+                    env=paths.source_env(),
+                    log_name=f"app_{app['id']}",
+                )
+                log.info("已启动应用 %s（源码模式，PID=%s）: %s", package_id, proc.pid, source_entry)
+            else:
+                proc = process.spawn_detached(entry, [], cwd=entry.parent)
+                log.info("已启动应用 %s（PID=%s）: %s", package_id, proc.pid, entry)
             return True, None
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)
@@ -1006,12 +1259,19 @@ class LauncherService:
         time.sleep(0.2)
         for _ in range(6):
             remaining = []
-            for name in ("launcher", "easycore", "localdata", "widgets", "webview"):
-                target = paths.runtime_file(name)
+            targets = [
+                paths.runtime_file(name)
+                for name in ("launcher", "easycore", "localdata", "widgets", "webview")
+            ]
+            try:
+                targets.extend(paths.runtime_dir().glob("backend_*.json"))
+            except Exception:
+                pass
+            for target in targets:
                 try:
                     target.unlink(missing_ok=True)
                 except Exception:
-                    remaining.append(name)
+                    remaining.append(target)
             if not remaining:
                 break
             time.sleep(0.1)

@@ -187,12 +187,50 @@ class HumanTest:
         ENV_DIR.mkdir(parents=True, exist_ok=True)
         (ENV_DIR / "apps").mkdir(parents=True, exist_ok=True)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
+        seeded_builtin = self._seed_builtin_apps()
         self.log_event(
             "env_prepared",
             install_dir=str(ENV_DIR),
             apps_dir=str(ENV_DIR / "apps"),
             data_dir=str(DATA_DIR),
+            builtin_apps=seeded_builtin,
         )
+
+    def _seed_builtin_apps(self):
+        """把带 builtin 标记的内置应用预置进模拟安装目录（随客户端自带）。"""
+        seeded = []
+        tools_dir = REPO_ROOT / "tools"
+        apps_dir = ENV_DIR / "apps"
+        if not tools_dir.is_dir():
+            return seeded
+        for manifest_path in sorted(tools_dir.glob("*/ec-package.json")):
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(manifest, dict) or not manifest.get("builtin"):
+                continue
+            app_id = str(manifest.get("id") or manifest_path.parent.name).strip()
+            if not app_id:
+                continue
+            target = apps_dir / app_id
+            target.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(manifest_path, target / "ec-package.json")
+            except Exception:
+                continue
+            for key in ("icon", "shortcut_icon"):
+                rel = manifest.get(key)
+                if not isinstance(rel, str) or not rel:
+                    continue
+                src = manifest_path.parent / rel
+                if src.is_file():
+                    try:
+                        shutil.copy2(src, target / rel)
+                    except Exception:
+                        pass
+            seeded.append(app_id)
+        return seeded
 
     def restore_env(self) -> bool:
         ok = True

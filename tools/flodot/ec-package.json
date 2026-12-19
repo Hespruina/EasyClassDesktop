@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "FloDot",
+  "name": "易点",
+  "version": "1.0.0",
+  "description": "常驻桌面的可自定义悬浮球，支持菜单按钮、展示窗模板与跨应用快捷操作。",
+  "publisher": "EasyClass",
+  "builtin": true,
+  "entry": "FloDot.exe",
+  "icon": "logo.png",
+  "shortcut_icon": "logo.ico",
+  "shortcut_name": "易点",
+  "capabilities": ["notify", "account", "window"],
+  "min_core_version": "1.0.0"
+}

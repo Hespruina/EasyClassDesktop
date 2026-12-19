@@ -43,6 +43,12 @@ jobs:
           - app: Randamer
             entry: Randamer.py
             module: randamer_app
+          - app: RandamerBackend
+            entry: RandamerBackend.py
+            module: randamer_backend
+          - app: FloDot
+            entry: FloDot.py
+            module: flodot_app
           - app: EasyCounter
             entry: EasyCounter.py
             module: tool_app
@@ -81,6 +87,7 @@ jobs:
         run: |
           $map = @{
             'Randamer' = 'randamer'
+            'RandamerBackend' = 'randamer'
             'EasyCounter' = 'easycounter'
             'EasyTasks' = 'easytasks'
             'EasySeats' = 'easyseats'
@@ -151,7 +158,9 @@ jobs:
             "HEAD:src/easyclass_sdk",
             "HEAD:packaging/build.py",
             "HEAD:.github/workflows/build-installer.yml",
-            "HEAD:resources"
+            "HEAD:resources",
+            "HEAD:tools/flodot",
+            "HEAD:tools/randamer"
           )
           $parts = foreach ($p in $paths) { git rev-parse $p }
           $hashDirs = @{
@@ -292,6 +301,8 @@ jobs:
             "EasyClassWidgets",
             "EasyClassPackageManager",
             "Randamer",
+            "RandamerBackend",
+            "FloDot",
             "EasyCounter",
             "EasyTasks",
             "EasySeats",

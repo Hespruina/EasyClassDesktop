@@ -86,7 +86,7 @@ APPS = {
         "data": [("resources", "resources")],
         "console": "disable",
         "icon": "resources/logo.ico",
-        "plugins": ["--enable-plugin=pyside6"],
+        "plugins": ["--enable-plugin=pyside6", "--include-module=PySide6.QtSvg"],
     },
     "EasyClassPackageManager": {
         "entry": "EasyClassPackageManager.py",
@@ -98,6 +98,12 @@ APPS = {
         "entry": "Randamer.py",
         "data": [("../randamer", "randamer"), ("resources", "resources")],
         "files": [("../randamer/favicon.ico", "logo.ico"), ("../randamer/logo.png", "logo.png")],
+        "console": "disable",
+        "icon": "../randamer/favicon.ico",
+    },
+    "RandamerBackend": {
+        "entry": "RandamerBackend.py",
+        "data": [],
         "console": "disable",
         "icon": "../randamer/favicon.ico",
     },
@@ -140,6 +146,13 @@ APPS = {
         "files": [("../easytextcounter/favicon.ico", "logo.ico"), ("../easytextcounter/logo.png", "logo.png")],
         "console": "disable",
         "icon": "../easytextcounter/favicon.ico",
+    },
+    "FloDot": {
+        "entry": "FloDot.py",
+        "data": [("src/flodot_app/web", "web"), ("resources", "resources")],
+        "files": [("tools/flodot/logo.png", "logo.png"), ("tools/flodot/logo.ico", "logo.ico")],
+        "console": "disable",
+        "icon": "tools/flodot/logo.ico",
     },
 }
 
@@ -209,8 +222,39 @@ def assemble_install_stage():
         if not src.exists():
             raise SystemExit(f"缺少构建产物: {src}")
         shutil.copytree(src, INSTALL_STAGE / name)
-    (INSTALL_STAGE / "apps").mkdir(exist_ok=True)
+    apps_stage = INSTALL_STAGE / "apps"
+    apps_stage.mkdir(exist_ok=True)
+    # 内置应用：随桌面安装包自带，无需通过应用中心手动安装
+    builtin_apps = {"FloDot": "flodot"}
+    for app_id, source_name in builtin_apps.items():
+        src = BUILD_DIR / f"{app_id}.dist"
+        if not src.is_dir():
+            raise SystemExit(f"缺少内置应用构建产物: {src}")
+        dst = apps_stage / app_id
+        shutil.copytree(src, dst)
+        manifest_src = ROOT / "tools" / source_name / "ec-package.json"
+        if not manifest_src.is_file():
+            raise SystemExit(f"缺少内置应用清单: {manifest_src}")
+        shutil.copy2(manifest_src, dst / "ec-package.json")
+        for file_name in ("logo.png", "logo.ico"):
+            fsrc = ROOT / "tools" / source_name / file_name
+            if fsrc.is_file() and not (dst / file_name).exists():
+                shutil.copy2(fsrc, dst / file_name)
+        print("已安装内置应用:", dst)
     print("已组装安装目录:", INSTALL_STAGE)
+
+
+def _merge_randamer_backend(dist_dir: Path):
+    """打包 Randamer 前把 RandamerBackend 构建产物并入 backend/ 子目录。"""
+    src = BUILD_DIR / "RandamerBackend.dist"
+    if not src.is_dir():
+        print(f"警告：缺少 RandamerBackend 构建产物 {src}，Randamer 包将不包含应用后端")
+        return
+    dst = dist_dir / "backend"
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+    print("已并入 Randamer 应用后端:", dst)
 
 
 def build_tool_package(app_id: str):
@@ -229,6 +273,8 @@ def build_tool_package(app_id: str):
     if not (dist_dir / f"{app_id}.exe").exists():
         print(f"跳过 {app_id}：缺少构建产物 {dist_dir}")
         return None
+    if app_id == "Randamer":
+        _merge_randamer_backend(dist_dir)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     package_id = str(manifest["id"])
     out_dir = DIST / "packages" / package_id

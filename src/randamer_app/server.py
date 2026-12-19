@@ -409,6 +409,14 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/randamer/ws":
                     # 本地不提供 WebSocket 服务；前端适配脚本已让 WS 直连云端 EasyCore
                     return self._send_json(404, {"success": False, "error": "WebSocket 直连云端，本地不提供"})
+                if path in ("/api/prefixes", "/api/prefixes/default"):
+                    # 前缀统一走本地 EasyCore（云端优先 + 本地缓存回退，全桌面共用）
+                    local_path = (
+                        "/api/local-prefixes"
+                        if path == "/api/prefixes"
+                        else "/api/local-prefixes/default"
+                    )
+                    return self._local_easycore_proxy("GET" if method == "GET" else "HEAD", local_path, query, b"")
                 if path.startswith("/api/"):
                     return self._proxy("GET" if method == "GET" else "HEAD", path[5:], query, b"")
                 return self._static(path)

@@ -25,7 +25,7 @@ from flask import Flask, Response, g, jsonify, redirect, request, send_from_dire
 
 from easyclass_sdk import __version__, cloud, log as log_mod, paths
 from easyclass_sdk.ws_hub import WsHub
-from easycore_local import console_bridge, local_lists, localdata
+from easycore_local import console_bridge, local_lists, localdata, prefix_cache
 
 log = logging.getLogger("easycore_local")
 APP_VERSION = __version__
@@ -1386,19 +1386,15 @@ def create_app(state: LocalCoreState) -> Flask:
             return jsonify({"success": False, "error": "名单不存在"}), 404
         return jsonify({"success": True, "list": detail})
 
-    # ---------- 播报前缀（代理到云端 EasyCore） ----------
-    def _forward_prefix_api(method, path, payload=None, query=""):
+    # ---------- 播报前缀（云端优先，失败回退本地 EasyCore 缓存；全桌面共用） ----------
+    def _cloud_prefix_raw(method, path, payload=None, query=""):
+        """请求云端前缀接口，返回 (status, data)，异常直接抛出。"""
         body = b""
         headers = {}
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        try:
-            result = state.cloud_forward(method, path, query, headers, body)
-        except TimeoutError:
-            return jsonify({"success": False, "error": "云端请求超时"}), 504
-        except Exception as exc:  # noqa: BLE001
-            return jsonify({"success": False, "error": f"云端请求失败: {exc}"}), 502
+        result = state.cloud_forward(method, path, query, headers, body)
         raw = result.get("body") or b""
         data = None
         if raw:
@@ -1409,30 +1405,138 @@ def create_app(state: LocalCoreState) -> Flask:
         if not isinstance(data, dict):
             data = {"success": False, "error": "云端返回格式异常"}
         status = int(result.get("status") or 502)
+        return status, data
+
+    def _refresh_personal_prefix_cache():
+        try:
+            st, fresh = _cloud_prefix_raw("GET", "/api/prefixes")
+        except Exception:
+            return
+        if st == 200 and isinstance(fresh, dict) and fresh.get("success") is not False:
+            prefix_cache.set_personal(fresh)
+
+    def _forward_prefix_api(method, path, payload=None, query="", refresh_personal=False):
+        try:
+            status, data = _cloud_prefix_raw(method, path, payload, query)
+        except TimeoutError:
+            return jsonify({"success": False, "error": "云端请求超时"}), 504
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"云端请求失败: {exc}"}), 502
+        if (
+            refresh_personal
+            and status in (200, 201)
+            and isinstance(data, dict)
+            and data.get("success") is not False
+        ):
+            # 写操作成功后尽力刷新个人前缀缓存，失败则保留旧缓存
+            _refresh_personal_prefix_cache()
         return jsonify(data), status
 
     @app.route("/api/local-prefixes", methods=["GET"])
     def local_prefixes_get():
-        return _forward_prefix_api("GET", "/api/prefixes")
+        try:
+            status, data = _cloud_prefix_raw("GET", "/api/prefixes")
+        except TimeoutError:
+            status, data = 504, {"success": False, "error": "云端请求超时"}
+        except Exception as exc:  # noqa: BLE001
+            status, data = 502, {"success": False, "error": f"云端请求失败: {exc}"}
+        if status == 200 and isinstance(data, dict) and data.get("success") is not False:
+            prefix_cache.set_personal(data)
+            return jsonify(data), 200
+        if status in (401, 403):
+            # 未登录 / 无权限：原样透传且不覆盖缓存
+            return jsonify(data), status
+        cached = prefix_cache.get_personal()
+        if isinstance(cached, dict):
+            payload = dict(cached)
+            payload["cached"] = True
+            return jsonify(payload), 200
+        return jsonify(data), status
+
+    @app.route("/api/local-prefixes/default", methods=["GET"])
+    def local_prefixes_default():
+        try:
+            status, data = _cloud_prefix_raw("GET", "/api/prefixes/default")
+        except TimeoutError:
+            status, data = 504, {"success": False, "error": "云端请求超时"}
+        except Exception as exc:  # noqa: BLE001
+            status, data = 502, {"success": False, "error": f"云端请求失败: {exc}"}
+        if status == 200 and isinstance(data, dict) and data.get("success") is not False:
+            prefix_cache.set_default(data)
+            return jsonify(data), 200
+        cached = prefix_cache.get_default()
+        if isinstance(cached, dict):
+            payload = dict(cached)
+            payload["cached"] = True
+            return jsonify(payload), 200
+        return jsonify(data), status
+
+    @app.route("/api/local-prefixes/broadcast", methods=["GET"])
+    def local_prefixes_broadcast():
+        # 1) 云端个人前缀
+        try:
+            status, data = _cloud_prefix_raw("GET", "/api/prefixes")
+        except Exception:
+            status, data = 0, None
+        if status == 200 and isinstance(data, dict) and data.get("success") is not False:
+            prefix_cache.set_personal(data)
+            texts = prefix_cache.broadcast_texts_from_personal(data)
+            if texts:
+                return jsonify({"success": True, "prefixes": texts, "source": "cloud_personal"})
+        # 2) 云端系统默认前缀
+        try:
+            status, data = _cloud_prefix_raw("GET", "/api/prefixes/default")
+        except Exception:
+            status, data = 0, None
+        if status == 200 and isinstance(data, dict) and data.get("success") is not False:
+            prefix_cache.set_default(data)
+            prefixes = prefix_cache.broadcast_texts_from_default(data)
+            if prefixes:
+                return jsonify({"success": True, "prefixes": prefixes, "source": "cloud_default"})
+        # 3) 缓存个人前缀
+        cached_personal = prefix_cache.get_personal()
+        if isinstance(cached_personal, dict):
+            texts = prefix_cache.broadcast_texts_from_personal(cached_personal)
+            if texts:
+                return jsonify(
+                    {"success": True, "prefixes": texts, "source": "cache_personal", "cached": True}
+                )
+        # 4) 缓存系统默认前缀
+        cached_default = prefix_cache.get_default()
+        if isinstance(cached_default, dict):
+            prefixes = prefix_cache.broadcast_texts_from_default(cached_default)
+            if prefixes:
+                return jsonify(
+                    {"success": True, "prefixes": prefixes, "source": "cache_default", "cached": True}
+                )
+        return jsonify({"success": False, "error": "暂无可用前缀"})
 
     @app.route("/api/local-prefixes", methods=["POST"])
     def local_prefixes_add():
         body = request.get_json(silent=True) or {}
-        return _forward_prefix_api("POST", "/api/prefixes", {"text": body.get("text") or ""})
+        return _forward_prefix_api(
+            "POST", "/api/prefixes", {"text": body.get("text") or ""}, refresh_personal=True
+        )
 
     @app.route("/api/local-prefixes/<int:prefix_id>", methods=["DELETE"])
     def local_prefixes_delete(prefix_id):
-        return _forward_prefix_api("DELETE", f"/api/prefixes/{int(prefix_id)}")
+        return _forward_prefix_api(
+            "DELETE", f"/api/prefixes/{int(prefix_id)}", refresh_personal=True
+        )
 
     @app.route("/api/local-prefixes/block", methods=["POST"])
     def local_prefixes_block():
         body = request.get_json(silent=True) or {}
-        return _forward_prefix_api("POST", "/api/prefixes/block", {"md5": body.get("md5") or ""})
+        return _forward_prefix_api(
+            "POST", "/api/prefixes/block", {"md5": body.get("md5") or ""}, refresh_personal=True
+        )
 
     @app.route("/api/local-prefixes/unblock", methods=["POST"])
     def local_prefixes_unblock():
         body = request.get_json(silent=True) or {}
-        return _forward_prefix_api("POST", "/api/prefixes/unblock", {"md5": body.get("md5") or ""})
+        return _forward_prefix_api(
+            "POST", "/api/prefixes/unblock", {"md5": body.get("md5") or ""}, refresh_personal=True
+        )
 
     # ---------- 桌面端偏好设置（全局初选模式 / 各应用模式与设置） ----------
     GLOBAL_MODE_KEY = "desktop_global_mode_initial"
