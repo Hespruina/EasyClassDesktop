@@ -111,9 +111,13 @@ def _cloud_forward(method: str, subpath: str, query: str = "", timeout: float = 
     外层失败时抛出 RuntimeError（携带中文原因）；超时抛出 TimeoutError。
     """
     easycore.ensure()
+    # 兼容调用方传入 "/api/xxx" 或 "xxx"，统一规范为单个 "/api/" 前缀
+    api_path = "/" + str(subpath or "").lstrip("/")
+    if not api_path.startswith("/api/"):
+        api_path = "/api" + api_path
     payload = {
         "method": method.upper(),
-        "path": "/api/" + subpath.lstrip("/"),
+        "path": api_path,
         "query": query or "",
         "headers": {},
         "body_b64": "",
