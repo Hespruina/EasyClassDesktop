@@ -7,6 +7,7 @@
   python packaging/build.py --skip-build    # 仅组装安装目录 / 包 / 安装器
 """
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,26 @@ ENTRIES = ROOT / "packaging" / "entries"
 BUILD_DIR = ROOT / "build" / "nuitka"
 DIST = ROOT / "dist"
 INSTALL_STAGE = DIST / "install"
-ISCC = Path(r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe")
+
+
+def _find_iscc() -> Path:
+    candidates = []
+    env_path = os.environ.get("ISCC_PATH")
+    if env_path:
+        candidates.append(env_path)
+    for version in ("7", "6"):
+        candidates.append(rf"C:\Program Files (x86)\Inno Setup {version}\ISCC.exe")
+        candidates.append(rf"C:\Program Files\Inno Setup {version}\ISCC.exe")
+    found = shutil.which("ISCC")
+    if found:
+        candidates.append(found)
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return Path(cand)
+    return Path(r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe")
+
+
+ISCC = _find_iscc()
 ECLOUD_ROOT = ROOT.parent / "EasyCore"
 RANDAMER_SRC = ROOT.parent / "randamer"
 MANIFEST_PATH = ROOT / "tools" / "randamer" / "ec-package.json"
@@ -92,7 +112,7 @@ def build_app(name: str):
     for src, dest in spec.get("files", []):
         cmd.append(f"--include-data-files={src}={dest}")
     cmd.append(str(ENTRIES / spec["entry"]))
-    env = dict(**__import__("os").environ)
+    env = dict(**os.environ)
     env["PYTHONPATH"] = str(SRC) + ((";" + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
     run(cmd, cwd=ROOT, env=env)
 
@@ -175,16 +195,17 @@ def build_randamer_package():
     metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     print("已生成 Randamer 包目录:", out_dir, f"({size/1024/1024:.1f} MB)")
 
-    cloud_dir = ECLOUD_ROOT / "packages" / package_id
-    cloud_dir.mkdir(parents=True, exist_ok=True)
-    for old in cloud_dir.glob("*"):
-        if old.is_file():
-            old.unlink()
-    for name in ("package.zip", "logo.png", "metadata.json"):
-        src = out_dir / name
-        if src.exists():
-            shutil.copy2(src, cloud_dir / name)
-    print("已同步云端 EasyCore 包目录:", cloud_dir)
+    if ECLOUD_ROOT.is_dir():
+        cloud_dir = ECLOUD_ROOT / "packages" / package_id
+        cloud_dir.mkdir(parents=True, exist_ok=True)
+        for old in cloud_dir.glob("*"):
+            if old.is_file():
+                old.unlink()
+        for name in ("package.zip", "logo.png", "metadata.json"):
+            src = out_dir / name
+            if src.exists():
+                shutil.copy2(src, cloud_dir / name)
+        print("已同步云端 EasyCore 包目录:", cloud_dir)
     return zip_path
 
 
@@ -197,28 +218,6 @@ def build_installer():
         print("安装包:", outputs[-1])
     else:
         raise SystemExit("未找到安装包输出")
-
-
-def build_cloud_deploy_package():
-    """打包云端 EasyCore（含 packages 目录）为可上传服务器的 zip。"""
-    out = DIST / "EasyCore-deploy.zip"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        out.unlink()
-    skip_dirs = {"data", "__pycache__", ".git", ".venv", "venv", "tests", "logs"}
-    count = 0
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file in sorted(ECLOUD_ROOT.rglob("*")):
-            if not file.is_file():
-                continue
-            rel = file.relative_to(ECLOUD_ROOT)
-            if any(part in skip_dirs for part in rel.parts):
-                continue
-            if rel.name.endswith((".pyc", ".pyo", ".log")) or rel.name == "EasyCore.zip":
-                continue
-            zf.write(file, rel.as_posix())
-            count += 1
-    print("已生成云端 EasyCore 部署包:", out, f"({count} 个文件, {out.stat().st_size/1024/1024:.1f} MB)")
 
 
 def main(argv=None):
@@ -247,8 +246,6 @@ def main(argv=None):
     if not args.skip_build or not args.only:
         if (BUILD_DIR / "Randamer.dist" / "Randamer.exe").exists():
             build_randamer_package()
-    if not args.skip_assemble and not names:
-        build_cloud_deploy_package()
     if not args.skip_installer and not names:
         build_installer()
     print("\n构建流程结束")
