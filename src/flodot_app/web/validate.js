@@ -74,14 +74,14 @@
     if (!isInt(menu.rows) || menu.rows < 1 || menu.rows > 5) add('menu.rows', '行数需为 1–5 的整数');
     if (!isInt(menu.cols) || menu.cols < 1 || menu.cols > 5) add('menu.cols', '列数需为 1–5 的整数');
 
-    /* ---- 背景与三态背景图 ---- */
+    /* ---- 背景与四态背景图 ---- */
     const bg = draft.background || {};
     if (!hex(bg.color)) add('background.color', '背景色需为 #RRGGBB 或 #RRGGBBAA 格式');
     if (!isNum(bg.opacity) || bg.opacity < 0 || bg.opacity > 1) add('background.opacity', '背景透明度需在 0–100% 之间');
     const bimg = bg.image || {};
-    ['expanded', 'snap_left', 'snap_right'].forEach(function (st) {
+    ['normal', 'expanded', 'snap_left', 'snap_right'].forEach(function (st) {
       const s = bimg.states && bimg.states[st];
-      if (!s) { add('background.image.states.' + st, '缺少背景图状态变换'); return; }
+      if (!s) { add('background.image.states.' + st, '缺少背景图状态变换（' + st + '）'); return; }
       if (!isNum(s.offset_x) || s.offset_x < -4000 || s.offset_x > 4000) add('background.image.states.' + st + '.offset_x', '偏移 X 需在 -4000–4000 之间');
       if (!isNum(s.offset_y) || s.offset_y < -4000 || s.offset_y > 4000) add('background.image.states.' + st + '.offset_y', '偏移 Y 需在 -4000–4000 之间');
       if (!isNum(s.scale) || s.scale < 0.1 || s.scale > 5) add('background.image.states.' + st + '.scale', '缩放需在 10%–500% 之间');

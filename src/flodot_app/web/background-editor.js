@@ -1,16 +1,16 @@
-/* FloDot 设置页 — 悬浮球背景图编辑器（展开 / 左贴边 / 右贴边 三态镂空画布） */
+/* FloDot 设置页 — 悬浮球背景图编辑器（常规 / 展开 / 左贴边 / 右贴边 四态镂空画布） */
 (function () {
   'use strict';
   const FD = window.FD = window.FD || {};
   const U = FD.util;
   const MENU_RADIUS = 15;
-  const STATE_NAMES = ['expanded', 'snap_left', 'snap_right'];
+  const STATE_NAMES = ['normal', 'expanded', 'snap_left', 'snap_right'];
 
   const BG = {
     root: null,
     els: {},
     view: { zoom: 1, panX: 0, panY: 0 },
-    selected: 'expanded',
+    selected: 'normal',
     snapSide: 'right',
     snapInit: false,
     img: { src: null, w: 0, h: 0, status: 'idle', token: 0 },
@@ -25,6 +25,7 @@
     return BG.snapSide === 'left' ? 'snap_left' : 'snap_right';
   }
   function stateDisplayName(name) {
+    if (name === 'normal') return '常规形态';
     if (name === 'expanded') return '展开形态';
     if (name === 'snap_left') return '贴边形态（左贴边）';
     if (name === 'snap_right') return '贴边形态（右贴边）';
@@ -49,6 +50,7 @@
   function resetStates() {
     const image = FD.store.draft.background.image;
     image.states = {
+      normal: { offset_x: 0, offset_y: 0, scale: 1.0 },
       expanded: { offset_x: 0, offset_y: 0, scale: 1.0 },
       snap_left: { offset_x: 0, offset_y: 0, scale: 1.0 },
       snap_right: { offset_x: 0, offset_y: 0, scale: 1.0 }
@@ -65,12 +67,19 @@
   function computeLayout() {
     const draft = FD.store.draft;
     const exp = computeRect('expanded');
+    const normal = computeRect('normal');
     const snap = computeRect('snap_right');
-    const PAD = 38, GAP = 110;
-    const snapTop = PAD + Math.max(0, Math.round((exp.h - snap.h) / 2));
-    const snapPos = { left: PAD + exp.w + GAP, top: snapTop, w: snap.w, h: snap.h };
+    const PAD = 38, GAP = 96;
+    const maxH = Math.max(exp.h, normal.h);
+    const normalLeft = PAD;
+    const expLeft = normalLeft + normal.w + GAP;
+    const snapLeft = expLeft + exp.w + GAP;
+    const normalTop = PAD + Math.max(0, Math.round((maxH - normal.h) / 2));
+    const snapTop = PAD + Math.max(0, Math.round((maxH - snap.h) / 2));
+    const snapPos = { left: snapLeft, top: snapTop, w: snap.w, h: snap.h };
     return {
-      expanded: { left: PAD, top: PAD, w: exp.w, h: exp.h },
+      normal: { left: normalLeft, top: normalTop, w: normal.w, h: normal.h },
+      expanded: { left: expLeft, top: PAD, w: exp.w, h: exp.h },
       snap_left: snapPos,
       snap_right: snapPos
     };
@@ -168,7 +177,7 @@
     if (!asset) {
       h += '<div class="bg-empty">' +
         '<div class="bg-empty-title">尚未选择背景图片</div>' +
-        '<div class="bg-empty-hint">支持 PNG / JPG / WEBP / GIF / BMP。选择图片后可在画布中分别调整「展开形态」与「贴边形态（左/右贴边）」的偏移与缩放。</div>' +
+        '<div class="bg-empty-hint">支持 PNG / JPG / WEBP / GIF / BMP。选择图片后可在画布中分别调整「常规形态」「展开形态」与「贴边形态（左/右贴边）」的偏移与缩放。</div>' +
         '<button type="button" class="btn btn-primary' + (BG.uploading ? ' loading' : '') + '" data-bg-act="choose" ' + (BG.uploading ? 'disabled' : '') + '><span class="spinner"></span><span class="btn-label">选择图片</span></button>' +
       '</div>';
       return h;
@@ -199,10 +208,11 @@
     '</div>';
     h += '<div class="bg-viewport" data-bg-viewport="1">' +
       '<div class="bg-captions">' +
+        '<span class="bg-caption ' + (BG.selected === 'normal' ? 'selected' : '') + '" data-bg-caption="normal">常规形态 · ⌀' + draft.ball.diameter + '</span>' +
         '<span class="bg-caption ' + (BG.selected === 'expanded' ? 'selected' : '') + '" data-bg-caption="expanded">展开形态 · ' + draft.menu.width + '×' + draft.menu.height + '</span>' +
         '<span class="bg-caption ' + (BG.selected === snapName ? 'selected' : '') + '" data-bg-caption="' + snapName + '">贴边形态（' + (BG.snapSide === 'left' ? '左贴边' : '右贴边') + '） · ⌀' + draft.ball.diameter + '</span>' +
       '</div>' +
-      '<div class="bg-scene" data-bg-scene="1">' + sampleHtml('expanded') + sampleHtml(snapName) + '</div>' +
+      '<div class="bg-scene" data-bg-scene="1">' + sampleHtml('normal') + sampleHtml('expanded') + sampleHtml(snapName) + '</div>' +
     '</div>';
     h += '<div class="bg-controls">' +
       '<div class="bg-state-ctl">' +
@@ -305,7 +315,7 @@
   }
 
   function applyAllSamples() {
-    ['expanded', snapStateName()].forEach(applySampleStyles);
+    ['normal', 'expanded', snapStateName()].forEach(applySampleStyles);
   }
 
   /* ---------------- 视图缩放 / 平移 ---------------- */
@@ -492,7 +502,7 @@
       renderAll();
       const choice = await FD.modal({
         title: '更换背景图',
-        message: '是否重置三态（展开形态 / 左贴边 / 右贴边）的偏移与缩放？',
+        message: '是否重置四态（常规形态 / 展开形态 / 左贴边 / 右贴边）的偏移与缩放？',
         buttons: [
           { label: '重置为默认', value: 'reset', kind: 'primary' },
           { label: '保留当前变换', value: 'keep', kind: 'ghost' },
@@ -506,7 +516,7 @@
         FD.store.touch('bg-asset');
         BG.lastAsset = undefined;
         refresh();
-        FD.toast('已更换背景图并重置三态变换', 'ok');
+        FD.toast('已更换背景图并重置四态变换', 'ok');
       } else if (choice === 'keep') {
         image.asset = asset;
         FD.store.clearError('background.image.asset');
@@ -525,7 +535,7 @@
       FD.store.touch('bg-asset');
       BG.lastAsset = undefined;
       refresh();
-      FD.toast('已选择背景图，三态变换已初始化为默认值', 'ok');
+      FD.toast('已选择背景图，四态变换已初始化为默认值', 'ok');
     }
   }
 
@@ -574,7 +584,7 @@
       if (BG.uploading) return;
       const choice = await FD.modal({
         title: '移除背景图',
-        message: '移除后悬浮球只显示背景色，三态偏移与缩放会重置为默认值。此操作仅修改草稿，保存并应用后生效。',
+        message: '移除后悬浮球只显示背景色，四态偏移与缩放会重置为默认值。此操作仅修改草稿，保存并应用后生效。',
         buttons: [
           { label: '取消', value: 'cancel', kind: 'ghost' },
           { label: '移除', value: 'remove', kind: 'danger' }
@@ -586,7 +596,7 @@
       resetStates();
       FD.store.touch('bg-remove');
       BG.lastAsset = undefined;
-      BG.selected = 'expanded';
+      BG.selected = 'normal';
       refresh();
       FD.toast('已移除背景图', 'ok');
     }
@@ -602,8 +612,8 @@
       BG.snapInit = true;
       BG.snapSide = (draft.ball && draft.ball.snap_side === 'left') ? 'left' : 'right';
     }
-    if (BG.selected !== 'expanded' && BG.selected !== snapStateName()) {
-      BG.selected = 'expanded';
+    if (BG.selected !== 'normal' && BG.selected !== 'expanded' && BG.selected !== snapStateName()) {
+      BG.selected = 'normal';
     }
     const asset = image.asset || null;
     if (!asset) {
@@ -619,7 +629,7 @@
   function resetAll() {
     BG.snapInit = false;
     BG.lastAsset = undefined;
-    BG.selected = 'expanded';
+    BG.selected = 'normal';
     BG.snapSide = 'right';
     BG.view = { zoom: 1, panX: 0, panY: 0 };
     refresh();

@@ -212,7 +212,7 @@ class FloDotOverlay(QWidget):
         image = bg.get("image") or {}
         states = image.get("states") or {}
         self._states = {}
-        for key in ("expanded", "snap_left", "snap_right"):
+        for key in ("normal", "expanded", "snap_left", "snap_right"):
             st = states.get(key) if isinstance(states.get(key), dict) else {}
             try:
                 self._states[key] = {
@@ -815,15 +815,11 @@ class FloDotOverlay(QWidget):
             if start_rect is None:
                 start_rect = QRectF(self._window_start_pos.x(), self._window_start_pos.y(), self._diameter, self._diameter)
             start = self._placement_for_state(f"snap_{side}", start_rect)
-            target = self._placement_for_state(
-                "expanded", self._expanded_rect_for_ball_geometry(self.frameGeometry(), geo)
-            )
+            target = self._placement_for_state("normal", QRectF(self.frameGeometry()))
             return self._lerp_placement(start, target, 1.0 - self._clip_factor)
         if self._is_snapped and self._snap_side in ("left", "right"):
             return self._placement_for_state(f"snap_{self._snap_side}", QRectF(self.frameGeometry()))
-        return self._placement_for_state(
-            "expanded", self._expanded_rect_for_ball_geometry(self.frameGeometry(), geo)
-        )
+        return self._placement_for_state("normal", QRectF(self.frameGeometry()))
 
     # ------------------------------------------------------------------
     # 元素淡入淡出动画
@@ -893,9 +889,7 @@ class FloDotOverlay(QWidget):
                     f"snap_{from_snap_side}", QRectF(current_geo)
                 )
             else:
-                self._img_menu_from = self._placement_for_state(
-                    "expanded", self._expanded_rect_for_center(current_center, geo)
-                )
+                self._img_menu_from = self._placement_for_state("normal", QRectF(current_geo))
             self._img_menu_to = self._placement_for_state("expanded", QRectF(self._menu_target_rect))
         else:
             self._menu_start_rect = current_geo
@@ -936,9 +930,7 @@ class FloDotOverlay(QWidget):
                 self._menu_target_radius = float(MIN_RADIUS)
                 self._menu_from_snap_side_for_anim = None
                 self._img_menu_from = self._placement_for_state("expanded", QRectF(current_geo))
-                self._img_menu_to = self._placement_for_state(
-                    "expanded", self._expanded_rect_for_center(self._menu_target_rect.center(), geo)
-                )
+                self._img_menu_to = self._placement_for_state("normal", QRectF(self._menu_target_rect))
 
         self._img_menu_progress = 0.0
         self._menu_animating = True
@@ -1066,12 +1058,9 @@ class FloDotOverlay(QWidget):
         self._menu_to_ball_start_size = (self.width(), self.height())
         self._menu_to_ball_start_radius = self._corner_radius
         self._menu_to_ball_animating = True
-        geo = self._screen_geo()
         final_ball_rect = QRect(self.x(), self.y(), self._diameter, self._diameter)
         self._img_m2b_from = from_placement
-        self._img_m2b_to = self._placement_for_state(
-            "expanded", self._expanded_rect_for_ball_geometry(final_ball_rect, geo)
-        )
+        self._img_m2b_to = self._placement_for_state("normal", QRectF(final_ball_rect))
         self._img_m2b_progress = 0.0
         self._fade_to_ball()
         self._menu_to_ball_anim.setStartValue(0.0)
@@ -1192,9 +1181,7 @@ class FloDotOverlay(QWidget):
         self._anim_target_pos = QPoint(int(target_x), int(target_y))
         target_ball = QRect(self._anim_target_pos.x(), self._anim_target_pos.y(), self._diameter, self._diameter)
         self._img_morph_from = from_placement
-        self._img_morph_to = self._placement_for_state(
-            "expanded", self._expanded_rect_for_ball_geometry(target_ball, geo)
-        )
+        self._img_morph_to = self._placement_for_state("normal", QRectF(target_ball))
         self._img_morph_progress = 0.0
         start_val = max(0.0, min(self._compute_unsnap_start_value(), 1.0))
         self._morph_anim.setStartValue(start_val)

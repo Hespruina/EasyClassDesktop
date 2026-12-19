@@ -105,6 +105,7 @@ def default_config() -> dict:
             "image": {
                 "asset": None,
                 "states": {
+                    "normal": {"offset_x": 0, "offset_y": 0, "scale": 1.0},
                     "expanded": {"offset_x": 0, "offset_y": 0, "scale": 1.0},
                     "snap_left": {"offset_x": 0, "offset_y": 0, "scale": 1.0},
                     "snap_right": {"offset_x": 0, "offset_y": 0, "scale": 1.0},
@@ -274,6 +275,7 @@ def merge_config_defaults(draft) -> dict:
             "image": {
                 "asset": image.get("asset", None),
                 "states": {
+                    "normal": _merge_state(states.get("normal")),
                     "expanded": _merge_state(states.get("expanded")),
                     "snap_left": _merge_state(states.get("snap_left")),
                     "snap_right": _merge_state(states.get("snap_right")),
@@ -464,7 +466,7 @@ def validate_config(cfg: dict) -> list:
     if asset not in (None, "") and not asset_exists(asset):
         err("background.image.asset", "背景图片不存在")
     states = _dict(image.get("states"))
-    for state in ("expanded", "snap_left", "snap_right"):
+    for state in ("normal", "expanded", "snap_left", "snap_right"):
         st = _dict(states.get(state))
         sp = f"background.image.states.{state}"
         for key in ("offset_x", "offset_y"):
@@ -737,7 +739,7 @@ def clean_config(cfg: dict) -> dict:
                         "offset_y": _num(_dict(states.get(key)).get("offset_y"), 0),
                         "scale": _num(_dict(states.get(key)).get("scale"), 1.0),
                     }
-                    for key in ("expanded", "snap_left", "snap_right")
+                    for key in ("normal", "expanded", "snap_left", "snap_right")
                 },
             },
         },
