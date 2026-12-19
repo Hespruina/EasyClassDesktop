@@ -54,9 +54,19 @@ MANIFEST_PATH = ROOT / "tools" / "randamer" / "ec-package.json"
 APPS = {
     "EasyCore": {
         "entry": "EasyCore.py",
-        "data": [("resources", "resources"), ("src/easycore_local/web", "web")],
+        "data": [
+            ("resources", "resources"),
+            ("src/easycore_local/web", "web"),
+            ("../EasyCore/models", "models"),
+        ],
+        "files": [("../EasyCore/public/console.html", "web/console.html")],
         "console": "disable",
         "icon": "resources/logo.ico",
+        "plugins": [
+            "--include-package=onnxruntime",
+            "--include-package-data=onnxruntime",
+            "--include-package-data=pypinyin",
+        ],
     },
     "EasyClassLauncher": {
         "entry": "EasyClassLauncher.py",
@@ -90,6 +100,56 @@ APPS = {
         "console": "disable",
         "icon": "../randamer/favicon.ico",
     },
+    "EasyCounter": {
+        "entry": "EasyCounter.py",
+        "data": [
+            ("../easycounter", "easycounter"),
+            ("../assets", "assets"),
+            ("src/tool_app/web", "web"),
+            ("resources", "resources"),
+        ],
+        "files": [("../easycounter/favicon.ico", "logo.ico"), ("../easycounter/logo.png", "logo.png")],
+        "console": "disable",
+        "icon": "../easycounter/favicon.ico",
+    },
+    "EasyTasks": {
+        "entry": "EasyTasks.py",
+        "data": [("../easytasks", "easytasks"), ("src/tool_app/web", "web"), ("resources", "resources")],
+        "files": [("../easytasks/favicon.ico", "logo.ico"), ("../easytasks/logo.png", "logo.png")],
+        "console": "disable",
+        "icon": "../easytasks/favicon.ico",
+    },
+    "EasySeats": {
+        "entry": "EasySeats.py",
+        "data": [("../easyseats", "easyseats"), ("src/tool_app/web", "web"), ("resources", "resources")],
+        "files": [("../easyseats/favicon.ico", "logo.ico"), ("../easyseats/logo.png", "logo.png")],
+        "console": "disable",
+        "icon": "../easyseats/favicon.ico",
+    },
+    "EasyScore": {
+        "entry": "EasyScore.py",
+        "data": [("../easyscore", "easyscore"), ("src/tool_app/web", "web"), ("resources", "resources")],
+        "files": [("../easyscore/favicon.ico", "logo.ico"), ("../easyscore/logo.png", "logo.png")],
+        "console": "disable",
+        "icon": "../easyscore/favicon.ico",
+    },
+    "EasyTextCounter": {
+        "entry": "EasyTextCounter.py",
+        "data": [("../easytextcounter", "easytextcounter"), ("src/tool_app/web", "web"), ("resources", "resources")],
+        "files": [("../easytextcounter/favicon.ico", "logo.ico"), ("../easytextcounter/logo.png", "logo.png")],
+        "console": "disable",
+        "icon": "../easytextcounter/favicon.ico",
+    },
+}
+
+# 工具应用（独立安装包）-> 包源目录名（tools/<目录>/ec-package.json）
+PACKAGE_APPS = {
+    "Randamer": "randamer",
+    "EasyCounter": "easycounter",
+    "EasyTasks": "easytasks",
+    "EasySeats": "easyseats",
+    "EasyScore": "easyscore",
+    "EasyTextCounter": "easytextcounter",
 }
 
 
@@ -126,7 +186,13 @@ def build_app(name: str):
         cmd.append(f"--include-data-files={src}={dest}")
     cmd.append(str(ENTRIES / spec["entry"]))
     env = dict(**os.environ)
-    env["PYTHONPATH"] = str(SRC) + ((";" + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
+    py_paths = [str(SRC)]
+    upstream_easycore = ROOT.parent / "EasyCore"
+    if upstream_easycore.is_dir():
+        py_paths.append(str(upstream_easycore))
+    if env.get("PYTHONPATH"):
+        py_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = ";".join(py_paths)
     # clcache 默认落在用户目录，CI 每次 runner 都是干净的；显式指向工作区目录，
     # 让 actions/cache 能持久化。只设默认值，不覆盖外部显式指定的 CLCACHE_DIR。
     env.setdefault("CLCACHE_DIR", str(CLCACHE_DIR))
@@ -146,15 +212,23 @@ def assemble_install_stage():
     print("已组装安装目录:", INSTALL_STAGE)
 
 
-def build_randamer_package():
+def build_tool_package(app_id: str):
+    """将一个工具应用（dist 目录）打包成应用中心可安装的 package.zip + metadata.json。"""
     import hashlib
     import json
 
-    dist_dir = BUILD_DIR / "Randamer.dist"
-    if not (dist_dir / "Randamer.exe").exists():
-        raise SystemExit(f"缺少 Randamer 构建产物: {dist_dir}")
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    version = str(manifest["version"])
+    source_name = PACKAGE_APPS.get(app_id)
+    if not source_name:
+        return None
+    manifest_path = ROOT / "tools" / source_name / "ec-package.json"
+    dist_dir = BUILD_DIR / f"{app_id}.dist"
+    if not manifest_path.exists():
+        print(f"跳过 {app_id}：缺少清单 {manifest_path}")
+        return None
+    if not (dist_dir / f"{app_id}.exe").exists():
+        print(f"跳过 {app_id}：缺少构建产物 {dist_dir}")
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     package_id = str(manifest["id"])
     out_dir = DIST / "packages" / package_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -164,7 +238,7 @@ def build_randamer_package():
             old.unlink()
     zip_path = out_dir / "package.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.write(MANIFEST_PATH, "ec-package.json")
+        zf.write(manifest_path, "ec-package.json")
         for file in sorted(dist_dir.rglob("*")):
             if file.is_file():
                 rel = file.relative_to(dist_dir).as_posix()
@@ -179,10 +253,23 @@ def build_randamer_package():
     sha256 = digest.hexdigest()
     size = zip_path.stat().st_size
 
-    logo_src = RANDAMER_SRC / "logo.png"
+    # 图标优先取 dist 根目录（构建时已随 files 复制），兼容从同级源码目录取
+    logo_candidates = [
+        dist_dir / "logo.png",
+        ROOT.parent / source_name / "logo.png",
+        DIST / "packages" / package_id / "logo.png",
+    ]
     logo_dst = out_dir / "logo.png"
-    if logo_src.exists():
-        shutil.copy2(logo_src, logo_dst)
+    for logo_src in logo_candidates:
+        if logo_src.exists():
+            if logo_src.resolve() != logo_dst.resolve():
+                shutil.copy2(logo_src, logo_dst)
+            break
+    # dist 根目录若没有图标文件，补充到发布目录
+    if not (dist_dir / "logo.ico").exists():
+        ico_src = ROOT.parent / source_name / "favicon.ico"
+        if ico_src.exists():
+            shutil.copy2(ico_src, dist_dir / "logo.ico")
 
     metadata = dict(manifest)
     metadata["icon"] = "logo.png"
@@ -198,7 +285,7 @@ def build_randamer_package():
             "size": size,
         }
     ]
-    extra_dist_file = ROOT / "tools" / "randamer" / "distributions.json"
+    extra_dist_file = ROOT / "tools" / source_name / "distributions.json"
     if extra_dist_file.exists():
         try:
             extra = json.loads(extra_dist_file.read_text(encoding="utf-8"))
@@ -209,7 +296,7 @@ def build_randamer_package():
     metadata["distributions"] = distributions
     metadata_path = out_dir / "metadata.json"
     metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("已生成 Randamer 包目录:", out_dir, f"({size/1024/1024:.1f} MB)")
+    print("已生成应用包目录:", out_dir, f"({size/1024/1024:.1f} MB)")
 
     if ECLOUD_ROOT.is_dir():
         cloud_dir = ECLOUD_ROOT / "packages" / package_id
@@ -223,6 +310,10 @@ def build_randamer_package():
                 shutil.copy2(src, cloud_dir / name)
         print("已同步云端 EasyCore 包目录:", cloud_dir)
     return zip_path
+
+
+def build_randamer_package():
+    return build_tool_package("Randamer")
 
 
 def build_installer():
@@ -268,9 +359,12 @@ def main(argv=None):
 
     if not args.skip_assemble and not names:
         assemble_install_stage()
-    if not args.skip_build or not args.only:
-        if (BUILD_DIR / "Randamer.dist" / "Randamer.exe").exists():
-            build_randamer_package()
+    # 构建所有已具备 dist 产物的工具应用包（支持单独 --only 构建与组装阶段）
+    for _app_id in PACKAGE_APPS:
+        if names and _app_id not in names:
+            continue
+        if (BUILD_DIR / f"{_app_id}.dist" / f"{_app_id}.exe").exists():
+            build_tool_package(_app_id)
     if not args.skip_installer and not names:
         build_installer()
     print("\n构建流程结束")

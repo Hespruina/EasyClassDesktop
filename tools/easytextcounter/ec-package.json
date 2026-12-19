@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "id": "EasyTextCounter",
+  "name": "易字数",
+  "version": "1.0.0",
+  "description": "手写字数识别工具，拍照或上传文稿自动框出每个字并返回总字数，支持云端与本地模型。",
+  "publisher": "EasyClass",
+  "entry": "EasyTextCounter.exe",
+  "icon": "logo.png",
+  "shortcut_icon": "logo.ico",
+  "shortcut_name": "易字数",
+  "capabilities": ["notify", "fileDialog", "account", "window"],
+  "min_core_version": "1.0.0"
+}

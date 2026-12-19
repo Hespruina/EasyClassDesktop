@@ -43,3 +43,13 @@ def ensure_service(name: str, timeout: float = 30.0):
 
 def open_easycore(timeout: float = 40.0):
     return call("easycore.open", {}, timeout=timeout)
+
+
+def open_console(tab: str = "", timeout: float = 40.0):
+    """打开（或聚焦）本地 EasyCore 的云端数据管理控制台窗口。"""
+    return call("console.open", {"tab": str(tab or "")}, timeout=timeout)
+
+
+def launch_app(package_id: str, timeout: float = 40.0):
+    """启动（或聚焦）已安装的桌面应用。"""
+    return call("app.launch", {"package_id": package_id}, timeout=timeout)

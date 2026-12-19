@@ -19,11 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from flask import Flask, g, jsonify, redirect, request
+from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory
 
 from easyclass_sdk import cloud, log as log_mod, paths
 from easyclass_sdk.ws_hub import WsHub
-from easycore_local import local_lists
+from easycore_local import local_lists, localdata
 
 log = logging.getLogger("easycore_local")
 APP_VERSION = "1.0.0"
@@ -527,10 +527,23 @@ class LocalCoreState:
             except Exception:
                 pass
 
-    def cloud_login_url(self) -> str:
+    @staticmethod
+    def _safe_next_path(raw) -> str:
+        text = str(raw or "").strip()
+        if not text.startswith("/") or text.startswith("//") or "://" in text or "\\" in text:
+            return "/"
+        if any(ch in text for ch in ("\r", "\n")):
+            return "/"
+        return text
+
+    def cloud_login_url(self, next_path: str = None) -> str:
         state = secrets.token_urlsafe(24)
         self.set_setting("cloud_login_state", state)
         self.set_setting("cloud_login_state_at", str(time.time()))
+        if next_path:
+            self.set_setting("cloud_login_next", self._safe_next_path(next_path))
+        else:
+            self.delete_setting("cloud_login_next")
         self.invalidate_user_cache()
         callback = f"http://127.0.0.1:{self.port}/api/cloud/auth/callback"
         query = urlencode({"redirect": callback, "state": state})
@@ -577,6 +590,7 @@ class LocalCoreState:
         self.delete_setting("cloud_login_state")
         self.delete_setting("cloud_login_state_at")
         self.delete_setting("cloud_login_base")
+        # cloud_login_next 由回调路由消费后清除
         try:
             (paths.runtime_dir() / "cloud_login_base.json").unlink(missing_ok=True)
         except Exception:
@@ -611,12 +625,17 @@ class LocalCoreState:
         return {"cookie_name": cookie_name, "session_id": session_id, "user": self.get_user()}
 
     # ---------- 云端代发（WS 优先，HTTP 回退，超时 30s） ----------
-    def cloud_forward(self, method: str, path: str, query: str = "", headers=None, body: bytes = b""):
+    def cloud_forward(self, method: str, path: str, query: str = "", headers=None, body: bytes = b"",
+                      timeout: float = CLOUD_TIMEOUT):
         method = method.upper()
+        timeout = float(timeout or CLOUD_TIMEOUT)
         link = self.cloud_link
-        if link is not None and link.connected:
+        # 易字数云端识别耗时可达 30s 以上：长连接代发会阻塞该连接的收发（心跳超时），
+        # 这类长耗时请求改走直连 HTTP 并延长读写超时。
+        long_running_text = path.rstrip("/") == "/api/text-counter/count" and timeout > 30.0
+        if link is not None and link.connected and not long_running_text:
             try:
-                return link.request(method, path, query, headers or {}, body or b"", timeout=CLOUD_TIMEOUT)
+                return link.request(method, path, query, headers or {}, body or b"", timeout=timeout)
             except TimeoutError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -627,7 +646,7 @@ class LocalCoreState:
         content_type = headers.get("Content-Type")
         target = path + (("?" + query) if query else "")
         status, out_headers, raw = self._cloud_http_raw(
-            method, target, body=body or b"", content_type=content_type, timeout=CLOUD_TIMEOUT
+            method, target, body=body or b"", content_type=content_type, timeout=timeout
         )
         return {"status": status, "headers": out_headers, "body": raw}
 
@@ -852,7 +871,8 @@ def create_app(state: LocalCoreState) -> Flask:
     @app.route("/api/cloud/login")
     def cloud_login():
         try:
-            return redirect(state.cloud_login_url())
+            next_path = request.args.get("next") or ""
+            return redirect(state.cloud_login_url(next_path))
         except Exception as exc:  # noqa: BLE001
             return redirect("/?error=" + quote(f"无法发起云端登录：{exc}"))
 
@@ -862,8 +882,13 @@ def create_app(state: LocalCoreState) -> Flask:
         state_value = request.args.get("state") or ""
         try:
             state.complete_cloud_login(code, state_value)
-            return redirect("/?login=success")
+            next_path = state._safe_next_path(state.get_setting("cloud_login_next") or "/")
+            state.delete_setting("cloud_login_next")
+            sep = "&" if "?" in next_path else "?"
+            target = next_path + (sep + "login=success" if next_path != "/" else "?login=success")
+            return redirect(target)
         except Exception as exc:  # noqa: BLE001
+            state.delete_setting("cloud_login_next")
             log.warning("云端登录回调失败: %s", exc)
             return redirect("/?error=" + quote(str(exc)))
 
@@ -911,9 +936,15 @@ def create_app(state: LocalCoreState) -> Flask:
         except Exception:
             return jsonify({"success": False, "error": "bad body"}), 400
         try:
-            result = state.cloud_forward(method, path, query, headers, body)
+            raw_timeout = body_req.get("timeout")
+            try:
+                timeout = float(raw_timeout) if raw_timeout is not None else CLOUD_TIMEOUT
+            except Exception:
+                timeout = CLOUD_TIMEOUT
+            timeout = max(5.0, min(300.0, timeout))
+            result = state.cloud_forward(method, path, query, headers, body, timeout=timeout)
         except TimeoutError:
-            return jsonify({"success": False, "error": f"云端请求超时({int(CLOUD_TIMEOUT)}s)"}), 504
+            return jsonify({"success": False, "error": f"云端请求超时({int(timeout)}s)"}), 504
         except Exception as exc:  # noqa: BLE001
             log.warning("云端转发失败 %s %s: %s", method, path, exc)
             return jsonify({"success": False, "error": f"云端请求失败: {exc}"}), 502
@@ -969,7 +1000,7 @@ def create_app(state: LocalCoreState) -> Flask:
     def tools_list():
         return jsonify({"success": True, "tools": state.list_tools()})
 
-    # ---------- 本地名单 ----------
+    # ---------- 本地名单（数据统一存放在本地数据核的 lists.db，与计票/任务/积分/座位表共用） ----------
     ACTIVE_LOCAL_LIST_KEY = "active_local_list_id"
 
     def _active_list_id():
@@ -988,34 +1019,37 @@ def create_app(state: LocalCoreState) -> Flask:
     @app.route("/api/local-lists", methods=["GET"])
     def local_lists_index():
         active_id = _active_list_id()
-        with state._lock, state._connect() as conn:
-            items = local_lists.list_lists(conn, active_id)
+        try:
+            items = localdata.local_lists_index(state)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("读取本地名单失败: %s", exc)
+            return jsonify({"success": False, "error": f"读取本地名单失败: {exc}"}), 503
         return jsonify({"success": True, "lists": items, "active_id": active_id})
 
     @app.route("/api/local-lists", methods=["POST"])
     def local_lists_create():
         body = request.get_json(silent=True) or {}
-        active_id = _active_list_id()
         try:
-            with state._lock, state._connect() as conn:
-                detail = local_lists.create_list(
-                    conn,
-                    body.get("name"),
-                    names=body.get("names"),
-                    genders=body.get("genders"),
-                    active_id=active_id,
-                )
+            detail = localdata.create_local_list(
+                state,
+                body.get("name"),
+                names=body.get("names"),
+                genders=body.get("genders"),
+            )
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
+        except Exception as exc:  # noqa: BLE001
+            log.warning("创建本地名单失败: %s", exc)
+            return jsonify({"success": False, "error": f"创建本地名单失败: {exc}"}), 503
         return jsonify({"success": True, "list": detail})
 
     @app.route("/api/local-lists/active", methods=["GET"])
     def local_lists_active():
-        active_id = _active_list_id()
-        detail = None
-        if active_id is not None:
-            with state._lock, state._connect() as conn:
-                detail = local_lists.get_list(conn, active_id, active_id)
+        try:
+            detail = localdata.get_active_local_list(state)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("读取激活本地名单失败: %s", exc)
+            detail = None
         return jsonify({"success": True, "list": detail})
 
     @app.route("/api/local-lists/batch-delete", methods=["POST"])
@@ -1029,8 +1063,10 @@ def create_app(state: LocalCoreState) -> Flask:
             except Exception:
                 continue
         active_id = _active_list_id()
-        with state._lock, state._connect() as conn:
-            removed = local_lists.delete_lists(conn, ids)
+        try:
+            removed = localdata.delete_local_lists(state, ids)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"删除本地名单失败: {exc}"}), 503
         if active_id is not None and active_id in ids:
             _set_active_list_id(None)
         return jsonify({"success": True, "removed": removed})
@@ -1048,11 +1084,14 @@ def create_app(state: LocalCoreState) -> Flask:
             return jsonify({"success": False, "error": "请选择要导出的名单"}), 400
         active_id = _active_list_id()
         lists = []
-        with state._lock, state._connect() as conn:
-            for list_id in ids:
-                detail = local_lists.get_list(conn, list_id, active_id)
-                if detail:
-                    lists.append(detail)
+        for list_id in ids:
+            try:
+                detail = localdata.get_local_list(state, list_id, require_active=True)
+            except Exception:
+                detail = None
+            if detail:
+                detail["active"] = active_id == int(list_id)
+                lists.append(detail)
         if not lists:
             return jsonify({"success": False, "error": "名单不存在"}), 404
         from flask import Response
@@ -1073,10 +1112,13 @@ def create_app(state: LocalCoreState) -> Flask:
     def local_lists_export_single(list_id):
         fmt = str(request.args.get("format") or "txt").lower()
         active_id = _active_list_id()
-        with state._lock, state._connect() as conn:
-            detail = local_lists.get_list(conn, list_id, active_id)
+        try:
+            detail = localdata.get_local_list(state, list_id, require_active=True)
+        except Exception:
+            detail = None
         if not detail:
             return jsonify({"success": False, "error": "名单不存在"}), 404
+        detail["active"] = active_id == list_id
         from flask import Response
 
         if fmt in ("xlsx", "excel"):
@@ -1093,29 +1135,30 @@ def create_app(state: LocalCoreState) -> Flask:
 
     @app.route("/api/local-lists/<int:list_id>", methods=["GET"])
     def local_lists_get(list_id):
-        active_id = _active_list_id()
-        with state._lock, state._connect() as conn:
-            detail = local_lists.get_list(conn, list_id, active_id)
+        try:
+            detail = localdata.get_local_list(state, list_id, require_active=True)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"读取本地名单失败: {exc}"}), 503
         if not detail:
             return jsonify({"success": False, "error": "名单不存在"}), 404
+        detail["active"] = _active_list_id() == list_id
         return jsonify({"success": True, "list": detail})
 
     @app.route("/api/local-lists/<int:list_id>", methods=["PUT"])
     def local_lists_update(list_id):
         body = request.get_json(silent=True) or {}
-        active_id = _active_list_id()
         try:
-            with state._lock, state._connect() as conn:
-                detail = local_lists.update_list(
-                    conn,
-                    list_id,
-                    name=body.get("name") if "name" in body else None,
-                    names=body.get("names") if "names" in body else None,
-                    genders=body.get("genders") if "genders" in body else None,
-                    active_id=active_id,
-                )
+            detail = localdata.update_local_list(
+                state,
+                list_id,
+                name=body.get("name") if "name" in body else None,
+                names=body.get("names") if "names" in body else None,
+                genders=body.get("genders") if "genders" in body else None,
+            )
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"更新本地名单失败: {exc}"}), 503
         if not detail:
             return jsonify({"success": False, "error": "名单不存在"}), 404
         return jsonify({"success": True, "list": detail})
@@ -1123,8 +1166,10 @@ def create_app(state: LocalCoreState) -> Flask:
     @app.route("/api/local-lists/<int:list_id>", methods=["DELETE"])
     def local_lists_delete(list_id):
         active_id = _active_list_id()
-        with state._lock, state._connect() as conn:
-            ok = local_lists.delete_list(conn, list_id)
+        try:
+            ok = localdata.delete_local_list(state, list_id)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"删除本地名单失败: {exc}"}), 503
         if active_id == list_id:
             _set_active_list_id(None)
         if not ok:
@@ -1133,12 +1178,12 @@ def create_app(state: LocalCoreState) -> Flask:
 
     @app.route("/api/local-lists/<int:list_id>/use", methods=["POST"])
     def local_lists_use(list_id):
-        with state._lock, state._connect() as conn:
-            detail = local_lists.get_list(conn, list_id, list_id)
+        try:
+            detail = localdata.use_local_list(state, list_id)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"切换本地名单失败: {exc}"}), 503
         if not detail:
             return jsonify({"success": False, "error": "名单不存在"}), 404
-        _set_active_list_id(list_id)
-        detail["active"] = True
         return jsonify({"success": True, "list": detail})
 
     # ---------- 播报前缀（代理到云端 EasyCore） ----------
@@ -1188,6 +1233,405 @@ def create_app(state: LocalCoreState) -> Flask:
     def local_prefixes_unblock():
         body = request.get_json(silent=True) or {}
         return _forward_prefix_api("POST", "/api/prefixes/unblock", {"md5": body.get("md5") or ""})
+
+    # ---------- 桌面端偏好设置（全局初选模式 / 各应用模式与设置） ----------
+    GLOBAL_MODE_KEY = "desktop_global_mode_initial"
+
+    def _app_key(app_id: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(app_id or ""))
+        if not cleaned:
+            raise ValueError("无效的应用标识")
+        return cleaned.lower()
+
+    def _read_app_settings(app_key: str) -> dict:
+        raw = state.get_setting(f"desktop_app_settings_{app_key}")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _app_prefs_snapshot(app_id: str) -> dict:
+        app_key = _app_key(app_id)
+        return {
+            "success": True,
+            "app_id": app_id,
+            "global_initial_mode": state.get_setting(GLOBAL_MODE_KEY) or None,
+            "mode": state.get_setting(f"desktop_app_mode_{app_key}") or None,
+            "settings": _read_app_settings(app_key),
+        }
+
+    @app.route("/api/app-prefs/<app_id>", methods=["GET"])
+    def app_prefs_get(app_id):
+        try:
+            return jsonify(_app_prefs_snapshot(app_id))
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+
+    @app.route("/api/app-prefs/<app_id>", methods=["POST"])
+    def app_prefs_set(app_id):
+        try:
+            app_key = _app_key(app_id)
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        body = request.get_json(silent=True) or {}
+        if "global_initial_mode" in body:
+            raw = body.get("global_initial_mode")
+            if raw in ("local", "cloud"):
+                state.set_setting(GLOBAL_MODE_KEY, raw)
+            elif raw in (None, ""):
+                state.delete_setting(GLOBAL_MODE_KEY)
+            else:
+                return jsonify({"success": False, "error": "无效的模式值"}), 400
+        if "mode" in body:
+            raw = body.get("mode")
+            if raw in ("local", "cloud"):
+                state.set_setting(f"desktop_app_mode_{app_key}", raw)
+            elif raw in (None, ""):
+                state.delete_setting(f"desktop_app_mode_{app_key}")
+            else:
+                return jsonify({"success": False, "error": "无效的模式值"}), 400
+        if "settings" in body:
+            if not isinstance(body.get("settings"), dict):
+                return jsonify({"success": False, "error": "settings 必须是对象"}), 400
+            merged = _read_app_settings(app_key)
+            for k, v in body["settings"].items():
+                key = re.sub(r"[^A-Za-z0-9_.-]", "", str(k))[:64]
+                if not key:
+                    continue
+                if v is None:
+                    merged.pop(key, None)
+                else:
+                    merged[key] = v
+            state.set_setting(
+                f"desktop_app_settings_{app_key}",
+                json.dumps(merged, ensure_ascii=False),
+            )
+        return jsonify(_app_prefs_snapshot(app_id))
+
+    # ---------- 本地数据核（复用云端 EasyCore 业务模块的本地单用户实例） ----------
+    @app.route("/api/localdata/ensure", methods=["GET"])
+    def localdata_ensure():
+        try:
+            info = localdata.ensure(state)
+            return jsonify({"success": True, "port": info.get("port"), "pid": info.get("pid")})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("本地数据核启动失败: %s", exc)
+            return jsonify({"success": False, "error": f"本地数据核不可用: {exc}"}), 503
+
+    @app.route("/api/localdata/forward", methods=["POST"])
+    def localdata_forward():
+        body_req = request.get_json(silent=True) or {}
+        method = str(body_req.get("method") or "GET").upper()
+        path = str(body_req.get("path") or "")
+        query = str(body_req.get("query") or "")
+        headers = body_req.get("headers") if isinstance(body_req.get("headers"), dict) else {}
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            return jsonify({"success": False, "error": "method not allowed"}), 405
+        if not path.startswith("/api/") or ".." in path or "://" in path:
+            return jsonify({"success": False, "error": "path not allowed"}), 403
+        try:
+            raw_body = body_req.get("body_b64") or ""
+            data = base64.b64decode(raw_body) if raw_body else b""
+        except Exception:
+            return jsonify({"success": False, "error": "bad body"}), 400
+        try:
+            result = localdata.forward(method, path, query, headers, data, timeout=180.0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("本地数据核转发失败 %s %s: %s", method, path, exc)
+            return jsonify({"success": False, "error": f"本地数据核请求失败: {exc}"}), 502
+        return jsonify({
+            "success": True,
+            "status": int(result.get("status") or 502),
+            "headers": result.get("headers") or {},
+            "body_b64": base64.b64encode(result.get("body") or b"").decode("ascii"),
+        })
+
+    # ---------- 桌面端云端管理控制台（复用云端 console.html，经本地代理访问云端） ----------
+    def _console_file() -> Path:
+        candidates = [Path(state.web_dir) / "console.html"]
+        try:
+            candidates.append(Path(state.web_dir).parents[3] / "EasyCore" / "public" / "console.html")
+        except Exception:
+            pass
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return candidates[0]
+
+    @app.route("/console")
+    def desktop_console():
+        console_path = _console_file()
+        if not console_path.is_file():
+            return ("管理控制台页面缺失", 404)
+        try:
+            html = console_path.read_text(encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            return (f"读取管理控制台页面失败: {exc}", 500)
+        inject = '<script>window.__EASYCORE_DESKTOP_CONSOLE__=true;</script>\n<script src="/console-adapter.js"></script>'
+        if "/console-adapter.js" not in html:
+            if "</body>" in html:
+                html = html.replace("</body>", inject + "\n</body>", 1)
+            else:
+                html += "\n" + inject
+        resp = Response(html, mimetype="text/html")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.route("/console-adapter.js")
+    def desktop_console_adapter():
+        adapter = Path(state.web_dir) / "console_adapter.js"
+        if not adapter.is_file():
+            return ("", 404)
+        resp = Response(adapter.read_text(encoding="utf-8"), mimetype="application/javascript")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.route("/easycore/favicon.ico")
+    def easycore_favicon():
+        for cand in (Path(state.web_dir) / "favicon.ico", paths.resources_dir() / "logo.ico"):
+            if cand.is_file():
+                return send_from_directory(str(cand.parent), cand.name)
+        return ("", 404)
+
+    @app.route("/easycore/logo.png")
+    def easycore_logo():
+        for cand in (Path(state.web_dir) / "logo.png", paths.resources_dir() / "logo.png"):
+            if cand.is_file():
+                return send_from_directory(str(cand.parent), cand.name)
+        return ("", 404)
+
+    def _console_next_from_request() -> str:
+        explicit = request.args.get("next")
+        if explicit:
+            return state._safe_next_path(explicit)
+        ref = request.headers.get("Referer") or ""
+        if ref:
+            try:
+                parts = urlsplit(ref)
+                if parts.path.startswith("/console"):
+                    target = parts.path + (("?" + parts.query) if parts.query else "")
+                    return state._safe_next_path(target)
+            except Exception:
+                pass
+        return "/console"
+
+    @app.route("/easycore/login")
+    def desktop_console_login():
+        try:
+            return redirect("/api/cloud/login?next=" + quote(_console_next_from_request(), safe=""))
+        except Exception as exc:  # noqa: BLE001
+            return redirect("/console?error=" + quote(f"无法发起云端登录：{exc}"))
+
+    @app.route("/easycore/logout")
+    def desktop_console_logout():
+        try:
+            state.cloud_logout()
+        except Exception:
+            pass
+        return redirect("/console")
+
+    @app.route("/easycore/", strict_slashes=False)
+    def desktop_console_home():
+        """管理控制台返回首页/登录后回跳都落到本地管理控制台。"""
+        tab = str(request.args.get("tab") or "").strip().lower()
+        if tab:
+            return redirect("/console?tab=" + quote(tab))
+        return redirect("/console")
+
+    @app.route("/easycore/api/user", methods=["GET"])
+    def desktop_console_user():
+        try:
+            user = state.get_user()
+        except Exception:
+            user = dict(GUEST_USER)
+        payload = {
+            "id": user.get("user_id", user.get("id", 0)),
+            "username": user.get("username") or "guest",
+            "email": user.get("email"),
+            "display_name": user.get("name") or user.get("display_name") or user.get("username") or "游客",
+            "is_guest": bool(user.get("is_guest", True)),
+            "is_sub": bool(user.get("is_sub", False)),
+            "can_manage_subs": False,
+        }
+        return jsonify(payload)
+
+    @app.route("/easycore/api/logout", methods=["POST"])
+    def desktop_console_api_logout():
+        state.cloud_logout()
+        return jsonify({"success": True})
+
+    @app.route(
+        "/easycore/api/<path:subpath>",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+    )
+    def desktop_console_api_proxy(subpath):
+        path = "/api/" + str(subpath or "").lstrip("/")
+        if ".." in path or "://" in path or path.startswith("/api/cloud/") or path.startswith("/api/desktop"):
+            return jsonify({"success": False, "error": "path not allowed"}), 403
+        method = request.method.upper()
+        body = request.get_data(cache=False) or b""
+        headers = {}
+        ct = request.headers.get("Content-Type")
+        if ct:
+            headers["Content-Type"] = ct
+        query = request.query_string.decode("utf-8", "replace")
+        try:
+            result = state.cloud_forward(method, path, query, headers, body)
+        except TimeoutError:
+            return jsonify({"success": False, "error": "云端请求超时"}), 504
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"云端请求失败: {exc}"}), 502
+        raw = result.get("body") or b""
+        status = int(result.get("status") or 502)
+        out_headers = result.get("headers") or {}
+        resp = Response(raw, status=status)
+        resp.headers["Content-Type"] = out_headers.get("Content-Type") or "application/json; charset=utf-8"
+        if out_headers.get("Location"):
+            resp.headers["Location"] = out_headers["Location"]
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    # ---------- 桌面对应工具页面（控制台里的“打开”动作经 Launcher 唤起桌面应用云模式） ----------
+    LINK_APPS = {
+        "/easycounter": ("EasyCounter", "易计票"),
+        "/easytasks": ("EasyTasks", "易任务"),
+        "/easyscore": ("EasyScore", "易积分"),
+        "/easyseats": ("EasySeats", "易排座"),
+        "/easytextcounter": ("EasyTextCounter", "易字数"),
+    }
+
+    def _handoff_html(app_id: str, app_name: str) -> str:
+        app_js = json.dumps(app_id)
+        name_js = json.dumps(app_name, ensure_ascii=False)
+        return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>正在打开 {app_name}</title>
+<style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#e2e8f0;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}}
+.card{{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px 32px;max-width:420px;text-align:center}}
+h1{{font-size:18px;margin:0 0 10px}} p{{font-size:13px;color:#94a3b8;line-height:1.7;margin:0}}
+.btn{{display:inline-block;margin-top:16px;padding:8px 18px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:13px}}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">正在打开 {app_name}…</h1>
+  <p id="desc">正在通过桌面端启动应用并载入所选数据。</p>
+  <a class="btn" id="backBtn" href="/console" style="display:none">返回控制台</a>
+</div>
+<script>
+(function(){{
+  var appId = {app_js};
+  var appName = {name_js};
+  var titleEl = document.getElementById('title');
+  var descEl = document.getElementById('desc');
+  var backBtn = document.getElementById('backBtn');
+  var query = (location.search || '').replace(/^\\?/, '');
+  fetch('/api/apps/open', {{
+    method: 'POST',
+    credentials: 'include',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{app_id: appId, query: query}})
+  }}).then(function(res){{ return res.json().catch(function(){{ return {{}}; }}).then(function(data){{ return {{ok: res.ok, data: data}}; }}); }})
+  .then(function(r){{
+    if (r.ok && r.data && r.data.ok) {{
+      titleEl.textContent = '已打开 ' + appName;
+      descEl.textContent = '应用已启动，可返回控制台继续管理。';
+      backBtn.style.display = 'inline-block';
+    }} else {{
+      titleEl.textContent = '打开 ' + appName + ' 失败';
+      descEl.textContent = (r.data && r.data.error) || '请确认已安装该应用后重试。';
+      backBtn.style.display = 'inline-block';
+    }}
+  }}).catch(function(err){{
+    titleEl.textContent = '打开 ' + appName + ' 失败';
+    descEl.textContent = String(err && err.message ? err.message : err);
+    backBtn.style.display = 'inline-block';
+  }});
+}})();
+</script>
+</body>
+</html>"""
+
+    for _prefix, (_app_id, _app_name) in LINK_APPS.items():
+        _endpoint = "desktop_handoff_" + _app_id
+
+        def _make_handler(app_id=_app_id, app_name=_app_name):
+            def _handler():
+                resp = Response(_handoff_html(app_id, app_name), mimetype="text/html")
+                resp.headers["Cache-Control"] = "no-store"
+                return resp
+
+            return _handler
+
+        app.add_url_rule(
+            _prefix,
+            endpoint=_endpoint,
+            view_func=_make_handler(),
+            methods=["GET"],
+            strict_slashes=False,
+        )
+
+    @app.route("/api/apps/open", methods=["POST"])
+    def desktop_apps_open():
+        body = request.get_json(silent=True) or {}
+        app_id = str(body.get("app_id") or "").strip()
+        allowed = {v[0] for v in LINK_APPS.values()}
+        if app_id not in allowed:
+            return jsonify({"ok": False, "error": "未知应用"}), 400
+        query = str(body.get("query") or "")
+        if ".." in query or len(query) > 2000:
+            query = ""
+        state.set_setting(
+            f"app_pending_open_{app_id}",
+            json.dumps({"query": query, "ts": time.time()}, ensure_ascii=False),
+        )
+        try:
+            from easyclass_sdk import launcher
+
+            launcher.call("app.launch", {"package_id": app_id}, timeout=25.0)
+        except Exception as exc:  # noqa: BLE001
+            state.delete_setting(f"app_pending_open_{app_id}")
+            log.warning("唤起桌面应用失败 %s: %s", app_id, exc)
+            return jsonify({"ok": False, "error": f"无法启动应用（可能尚未安装）: {exc}"}), 400
+        return jsonify({"ok": True})
+
+    @app.route("/api/apps/launch-context", methods=["GET"])
+    def desktop_apps_launch_context():
+        app_id = str(request.args.get("app_id") or "").strip()
+        allowed = {v[0] for v in LINK_APPS.values()}
+        if app_id not in allowed:
+            return jsonify({"ok": False, "error": "未知应用"}), 400
+        key = f"app_pending_open_{app_id}"
+        raw = state.get_setting(key)
+        if not raw:
+            return jsonify({"ok": True, "context": None})
+        state.delete_setting(key)
+        try:
+            ctx = json.loads(raw)
+            if not isinstance(ctx, dict):
+                ctx = None
+        except Exception:
+            ctx = None
+        return jsonify({"ok": True, "context": ctx})
+
+    @app.route("/api/apps/open-console", methods=["POST"])
+    def desktop_apps_open_console():
+        body = request.get_json(silent=True) or {}
+        tab = str(body.get("tab") or "").strip().lower()
+        try:
+            from easyclass_sdk import launcher
+
+            launcher.call("console.open", {"tab": tab}, timeout=20.0)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"ok": False, "error": f"无法打开管理控制台: {exc}"}), 500
+        return jsonify({"ok": True})
 
     @app.route("/api/shutdown", methods=["POST"])
     def shutdown():

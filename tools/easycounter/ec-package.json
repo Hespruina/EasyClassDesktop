@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "id": "EasyCounter",
+  "name": "易计票",
+  "version": "1.0.0",
+  "description": "投票计票工具，多计票任务管理、本地/云端双模式、多端实时同步。",
+  "publisher": "EasyClass",
+  "entry": "EasyCounter.exe",
+  "icon": "logo.png",
+  "shortcut_icon": "logo.ico",
+  "shortcut_name": "易计票",
+  "capabilities": ["notify", "fileDialog", "account", "window", "localLists"],
+  "min_core_version": "1.0.0"
+}

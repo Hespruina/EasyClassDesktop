@@ -12,6 +12,7 @@ from werkzeug.serving import make_server
 from easyclass_sdk import log as log_mod
 from easyclass_sdk import paths, process
 from easycore_local.cloud_link import CloudLink
+from easycore_local import localdata
 from easycore_local.randamer_relay import RandamerRelay
 from easycore_local.service import LocalCoreState, create_app
 
@@ -83,6 +84,10 @@ def main() -> int:
     try:
         if state.randamer_relay is not None:
             state.randamer_relay.stop()
+    except Exception:
+        pass
+    try:
+        localdata.stop()
     except Exception:
         pass
     try:

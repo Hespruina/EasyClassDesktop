@@ -566,6 +566,12 @@ class WebviewService:
                 log.exception("绑定窗口事件失败")
             if entry.modal_parent:
                 self._apply_modal(entry)
+                try:
+                    # 原生关闭按钮触发 FormClosing 时，先恢复父窗口可用状态，
+                    # 否则系统会在父窗口禁用时把焦点交给其他窗口（如 Launcher）。
+                    win.events.closing += lambda: self._enable_modal_parent(entry)
+                except Exception:
+                    log.exception("绑定模态窗口关闭事件失败")
             log.info("已创建窗口 %s/%s -> %s", tool_id, window_id, descriptor["url"])
         return {"window_id": window_id, "existed": False}
 
@@ -615,6 +621,55 @@ class WebviewService:
         except Exception:
             log.exception("设置模态窗口属主失败")
 
+    def _enable_modal_parent(self, entry):
+        """在模态窗口关闭前恢复父窗口的可用状态，避免焦点被系统转交给其他窗口。"""
+        if entry is None or not entry.modal_parent:
+            return None
+        parent_tool, parent_wid = entry.modal_parent
+        with self._lock:
+            parent = self._windows.get(parent_tool, {}).get(parent_wid)
+        if parent is not None:
+            self._set_native_enabled(parent, True)
+        return parent
+
+    def _activate_native_window(self, entry):
+        """将窗口提到普通窗口层级最前并激活（不改变置顶属性）。"""
+        if os.name != "nt" or entry is None:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            hwnd = entry.window.native.Handle.ToInt32()
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SetWindowPos.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_SHOWWINDOW = 0x0040
+            user32.SetWindowPos(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_void_p(0),  # HWND_TOP
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
+            )
+            user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+        except Exception:
+            log.exception("激活父窗口失败: %s/%s", entry.tool_id, entry.window_id)
+
     def _release_modal_parent(self, entry):
         if entry is None or getattr(entry, "_modal_released", False):
             return
@@ -627,6 +682,7 @@ class WebviewService:
         if parent is None:
             return
         self._set_native_enabled(parent, True)
+        self._activate_native_window(parent)
         if entry.modal_reload:
             target = getattr(entry, "modal_navigate_url", None) or parent.descriptor.get("url")
             if not target:
@@ -858,6 +914,9 @@ class WebviewService:
                 return False
             conn = self._conns.get(tool_id)
         self._forget_descriptor(tool_id, window_id)
+        # 模态窗口销毁前先恢复父窗口可用，避免关闭瞬间系统把焦点交给 Launcher 等窗口
+        if entry.modal_parent:
+            self._enable_modal_parent(entry)
         try:
             entry.window.destroy()
         except Exception:
@@ -1008,6 +1067,14 @@ class WebviewService:
                 if "localLists" not in capabilities and "account" not in capabilities:
                     return {"ok": False, "error": "未声明能力: localLists"}
                 self.open_local_lists_modal(tool_id, window_id)
+                return {"ok": True}
+            if method == "openConsole":
+                if "account" not in capabilities and "window" not in capabilities:
+                    return {"ok": False, "error": "未声明能力: account"}
+                from easyclass_sdk import launcher
+
+                tab = str(params.get("tab") or "").strip().lower()
+                launcher.open_console(tab)
                 return {"ok": True}
             if method == "openPrefixes":
                 if "account" not in capabilities and "localLists" not in capabilities:

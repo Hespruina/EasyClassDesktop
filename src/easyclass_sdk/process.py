@@ -73,6 +73,13 @@ def _pid_alive(pid) -> bool:
         return False
 
 
+pid_alive = _pid_alive
+
+
+def wait_pid_exit(pid: int, timeout: float) -> bool:
+    return _wait_pid_exit(pid, timeout)
+
+
 def service_alive(name: str, timeout: float = 1.0) -> bool:
     info = paths.read_runtime(name)
     if not info or not info.get("port"):
@@ -337,3 +344,119 @@ def kill_pid(pid: int) -> None:
             )
     except Exception:
         pass
+
+
+def _iter_windows_processes():
+    """遍历 Windows 进程，返回 (pid, 可执行文件路径或名称)。"""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            pid = int(entry.th32ProcessID)
+            path = ""
+            if pid and pid != os.getpid():
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if handle:
+                    try:
+                        buf = ctypes.create_unicode_buffer(32768)
+                        size = wintypes.DWORD(len(buf))
+                        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                            path = buf.value
+                    finally:
+                        kernel32.CloseHandle(handle)
+            yield pid, path or entry.szExeFile
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+
+
+def kill_processes_in_dir(root) -> int:
+    """结束可执行文件位于指定目录（含子目录）下的进程，返回结束的进程数。"""
+    if os.name != "nt":
+        return 0
+    try:
+        base = Path(root).resolve()
+    except Exception:
+        return 0
+    prefix = str(base).lower().rstrip("\\/") + "\\"
+    killed = 0
+    for pid, path in _iter_windows_processes():
+        if not pid or pid == os.getpid():
+            continue
+        try:
+            full = str(Path(path).resolve()).lower()
+        except Exception:
+            full = str(path).lower()
+        if full.startswith(prefix):
+            kill_pid(pid)
+            killed += 1
+    return killed
+
+
+def kill_runtime_services(exclude=()) -> int:
+    """按运行时记录兜底结束残留服务进程（用于 Launcher 不可用时的退出清理）。"""
+    skip = {int(p) for p in (exclude or []) if p} | {os.getpid()}
+    killed = 0
+    for name in ("webview", "easycore", "widgets", "launcher"):
+        info = paths.read_runtime(name)
+        if not info:
+            continue
+        try:
+            pid = int(info.get("pid") or 0)
+        except Exception:
+            pid = 0
+        if not pid or pid in skip:
+            continue
+        if _pid_alive(pid):
+            kill_pid(pid)
+            killed += 1
+        try:
+            paths.runtime_file(name).unlink(missing_ok=True)
+        except Exception:
+            pass
+    return killed

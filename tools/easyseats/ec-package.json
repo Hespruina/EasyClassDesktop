@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "id": "EasySeats",
+  "name": "易排座",
+  "version": "1.0.0",
+  "description": "教室座位编排工具，支持格局编辑、小组划分与随机排座，本地/云端双模式。",
+  "publisher": "EasyClass",
+  "entry": "EasySeats.exe",
+  "icon": "logo.png",
+  "shortcut_icon": "logo.ico",
+  "shortcut_name": "易排座",
+  "capabilities": ["notify", "fileDialog", "account", "window", "localLists"],
+  "min_core_version": "1.0.0"
+}

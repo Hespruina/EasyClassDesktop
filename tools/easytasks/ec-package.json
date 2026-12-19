@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "id": "EasyTasks",
+  "name": "易任务",
+  "version": "1.0.0",
+  "description": "教学任务完成情况统计工具，无极进度 + 五星评分，本地/云端双模式与实时总览。",
+  "publisher": "EasyClass",
+  "entry": "EasyTasks.exe",
+  "icon": "logo.png",
+  "shortcut_icon": "logo.ico",
+  "shortcut_name": "易任务",
+  "capabilities": ["notify", "fileDialog", "account", "window", "localLists"],
+  "min_core_version": "1.0.0"
+}

@@ -43,8 +43,8 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\install\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\resources\logo.ico"; Comment: "EasyClass 课易桌面应用中心"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\resources\logo.ico"; Comment: "EasyClass 课易桌面应用中心"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\EasyClassLauncher\resources\logo.ico"; Comment: "EasyClass 课易桌面应用中心"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\EasyClassLauncher\resources\logo.ico"; Comment: "EasyClass 课易桌面应用中心"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
@@ -55,3 +55,8 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassWebview.exe /T"; Fl
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassWidgets.exe /T"; Flags: runhidden; RunOnceId: "KillWidgets"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyCore.exe /T"; Flags: runhidden; RunOnceId: "KillCore"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM Randamer.exe /T"; Flags: runhidden; RunOnceId: "KillRandamer"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyCounter.exe /T"; Flags: runhidden; RunOnceId: "KillEasyCounter"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyTasks.exe /T"; Flags: runhidden; RunOnceId: "KillEasyTasks"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasySeats.exe /T"; Flags: runhidden; RunOnceId: "KillEasySeats"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyScore.exe /T"; Flags: runhidden; RunOnceId: "KillEasyScore"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyTextCounter.exe /T"; Flags: runhidden; RunOnceId: "KillEasyTextCounter"

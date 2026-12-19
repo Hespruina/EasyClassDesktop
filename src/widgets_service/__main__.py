@@ -200,11 +200,26 @@ class WidgetsApp:
             self._call_launcher_async("launcher.show")
 
     def _quit_all(self):
-        try:
-            launcher.call("shutdown", {}, timeout=5.0)
-        except Exception:
-            pass
-        QTimer.singleShot(250, self.app.quit)
+        """托盘退出：后台通知 Launcher 统一清理，避免阻塞托盘线程或退出时反向拉起服务。"""
+
+        def _work():
+            try:
+                launcher.call("shutdown", {}, timeout=5.0, ensure_running=False)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("通知 Launcher 退出失败，执行本地兜底清理: %s", exc)
+                try:
+                    process.kill_processes_in_dir(paths.apps_dir())
+                except Exception:
+                    pass
+                try:
+                    process.kill_runtime_services()
+                except Exception:
+                    pass
+            task = Task("__ui_quit__", {})
+            task.event.set()
+            self.tasks.put(task)
+
+        threading.Thread(target=_work, name="widgets-quit-all", daemon=True).start()
 
     def _drain_tasks(self):
         for _ in range(20):
@@ -255,6 +270,9 @@ class WidgetsApp:
             return {"ok": True}
         if method == "quit":
             QTimer.singleShot(200, self.app.quit)
+            return {"ok": True}
+        if method == "__ui_quit__":
+            self.app.quit()
             return {"ok": True}
         raise ValueError(f"未知方法: {method}")
 

@@ -73,6 +73,7 @@ class LauncherService:
         self.install_task = None
         self.main_window_requested = False
         self._pm_proc = None
+        self._shutting_down = False
         self._webview_session = None
         self.ws_hub = WsHub()
         self._account_cache = {
@@ -306,6 +307,8 @@ class LauncherService:
         params = params or {}
         if method == "ping":
             return {"ok": True, "service": "launcher", "pid": os.getpid()}
+        if self._shutting_down:
+            raise ipc.IpcError("EasyClass 正在退出")
         if method == "launcher.show":
             threading.Thread(target=self.show_launcher, name="launcher-show", daemon=True).start()
             return {"ok": True}
@@ -322,6 +325,13 @@ class LauncherService:
         if method == "easycore.open":
             threading.Thread(target=self.open_easycore, name="easycore-open", daemon=True).start()
             return {"ok": True}
+        if method == "console.open":
+            tab = str(params.get("tab") or "").strip().lower()
+            allowed_tabs = ("account", "lists", "groups", "seats", "counter", "tasks", "score", "prefixes", "subusers")
+            if tab not in allowed_tabs:
+                tab = ""
+            threading.Thread(target=self.open_console, args=(tab,), name="console-open", daemon=True).start()
+            return {"ok": True}
         if method == "app.launch":
             package_id = str(params.get("package_id") or "").strip()
             ok, err = self.launch_app(package_id)
@@ -334,6 +344,8 @@ class LauncherService:
         raise ipc.IpcError(f"未知方法: {method}")
 
     def create_webview_session(self, tool_id: str, pid: int = 0):
+        if self._shutting_down:
+            raise ipc.IpcError("EasyClass 正在退出")
         info = process.ensure_service("webview", timeout=45)
         port = int(info["port"])
         admin_token = str(info.get("admin_token") or "")
@@ -400,6 +412,34 @@ class LauncherService:
             capabilities=["notify", "fileDialog", "account", "window"],
         )
         log.info("已请求打开 EasyCore 账户中心窗口 -> %s", url)
+
+    def open_console(self, tab: str = ""):
+        """打开本地 EasyCore 托管的云端数据管理控制台（完整对齐云端控制台）。"""
+        session = self._webview_session
+        if session is None:
+            return
+        info = process.ensure_service("easycore", timeout=30)
+        url = f"http://127.0.0.1:{info['port']}/console"
+        if tab:
+            url += f"?tab={tab}"
+        with self._lock:
+            if "console" in session.desired:
+                try:
+                    session.focus_window("console")
+                    return
+                except Exception:
+                    pass
+        session.create_window(
+            "console",
+            url=url,
+            title="EasyClass 管理控制台",
+            width=1280,
+            height=860,
+            min_width=960,
+            min_height=640,
+            capabilities=["notify", "fileDialog", "account", "window"],
+        )
+        log.info("已请求打开本地管理控制台窗口 -> %s", url)
 
     def open_install_window(self):
         session = self._webview_session
@@ -827,37 +867,85 @@ class LauncherService:
             return False, str(exc)
 
     # ---------- 退出 ----------
+    @staticmethod
+    def _ensure_pid_dead(pid, wait_timeout: float = 0.0):
+        try:
+            pid = int(pid or 0)
+        except Exception:
+            return
+        if pid <= 0 or pid == os.getpid():
+            return
+        if wait_timeout > 0 and process.wait_pid_exit(pid, wait_timeout):
+            return
+        if process.pid_alive(pid):
+            process.kill_pid(pid)
+
     def _shutdown(self):
         log.info("收到退出指令，正在关闭 EasyClass 桌面服务…")
+        with self._lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
         self._stop.set()
         try:
             if self._webview_session:
                 self._webview_session.stop()
         except Exception:
             pass
-        # 关闭 Webview / Widgets / EasyCore
+        # 若安装任务仍在运行，先结束 PackageManager
+        try:
+            proc = self._pm_proc
+            if proc is not None and proc.poll() is None:
+                process.kill_pid(proc.pid)
+        except Exception:
+            pass
+        # 先结束已安装应用（如易点名），避免其在服务退出过程中自动重连并重新拉起服务
+        try:
+            killed = process.kill_processes_in_dir(paths.apps_dir())
+            if killed:
+                log.info("已结束 %s 个已安装应用进程", killed)
+        except Exception:
+            log.exception("结束已安装应用进程失败")
+        # 关闭 Webview：先优雅通知，超时后兜底结束
         try:
             info = paths.read_runtime("webview")
             if info:
-                ipc.hello_call(
-                    info["port"],
-                    {"role": "admin", "token": info.get("admin_token", "")},
-                    "shutdown",
-                    {},
-                    timeout=3.0,
-                )
+                try:
+                    ipc.hello_call(
+                        info["port"],
+                        {"role": "admin", "token": info.get("admin_token", "")},
+                        "shutdown",
+                        {},
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+                self._ensure_pid_dead(info.get("pid"), wait_timeout=3.0)
         except Exception:
             pass
+        # 让托盘服务退出
         try:
             info = paths.read_runtime("widgets")
             if info:
-                ipc.rpc_call(info["port"], "quit", {}, timeout=2.0)
+                try:
+                    ipc.rpc_call(info["port"], "quit", {}, timeout=2.0)
+                except Exception:
+                    pass
+                self._ensure_pid_dead(info.get("pid"), wait_timeout=3.0)
         except Exception:
             pass
+        # 本地数据核（EasyCore 子进程）直接结束
+        try:
+            info = paths.read_runtime("localdata")
+            if info:
+                self._ensure_pid_dead(info.get("pid"))
+        except Exception:
+            pass
+        # EasyCore 直接结束
         try:
             info = paths.read_runtime("easycore")
-            if info and info.get("pid"):
-                process.kill_pid(int(info["pid"]))
+            if info:
+                self._ensure_pid_dead(info.get("pid"))
         except Exception:
             pass
         try:
@@ -865,11 +953,11 @@ class LauncherService:
                 self._ipc_server.shutdown()
         except Exception:
             pass
-        time.sleep(0.4)
-        for name in ("launcher", "easycore", "widgets"):
+        time.sleep(0.2)
+        for name in ("launcher", "easycore", "localdata", "widgets", "webview"):
             try:
                 info = paths.read_runtime(name)
-                if info and info.get("pid") == os.getpid():
+                if name == "launcher" or not info or not process.pid_alive(info.get("pid")):
                     paths.runtime_file(name).unlink(missing_ok=True)
             except Exception:
                 pass

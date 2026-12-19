@@ -8,6 +8,8 @@ COMPILED = "__compiled__" in globals()
 
 SERVICE_SPECS = {
     "easycore": {"exe": "EasyCore", "runtime": "easycore", "args": ["--daemon"], "title": "EasyCore"},
+    # 本地数据核复用云端 EasyCore 业务模块（同一 EasyCore 可执行文件按参数切换入口）
+    "localdata": {"exe": "EasyCore", "runtime": "localdata", "args": ["--local-data-core"], "title": "EasyClassLocalDataCore"},
     "webview": {"exe": "EasyClassWebview", "runtime": "webview", "args": ["--daemon"], "title": "EasyClassWebview"},
     "widgets": {"exe": "EasyClassWidgets", "runtime": "widgets", "args": ["--daemon"], "title": "EasyClassWidgets"},
     "launcher": {"exe": "EasyClassLauncher", "runtime": "launcher", "args": ["--daemon"], "title": "EasyClassLauncher"},
