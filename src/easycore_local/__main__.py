@@ -12,6 +12,7 @@ from werkzeug.serving import make_server
 from easyclass_sdk import log as log_mod
 from easyclass_sdk import paths, process
 from easycore_local.cloud_link import CloudLink
+from easycore_local.randamer_relay import RandamerRelay
 from easycore_local.service import LocalCoreState, create_app
 
 log = logging.getLogger("easycore_local")
@@ -72,9 +73,18 @@ def main() -> int:
     state.cloud_link = CloudLink(state)
     state.cloud_link.start()
 
+    # 常驻易点名云端遥控 WS 中继：提前获取并缓存遥控码，供 Randamer 页面直接复用
+    state.randamer_relay = RandamerRelay()
+    state.randamer_relay.start()
+
     while not stop_evt.wait(0.5):
         pass
 
+    try:
+        if state.randamer_relay is not None:
+            state.randamer_relay.stop()
+    except Exception:
+        pass
     try:
         server.shutdown()
     except Exception:

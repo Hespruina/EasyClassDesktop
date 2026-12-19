@@ -13,7 +13,31 @@ permissions:
 
 jobs:
   build:
+    name: Build ${{ matrix.app }}
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - app: EasyCore
+            entry: EasyCore.py
+            module: easycore_local
+          - app: EasyClassLauncher
+            entry: EasyClassLauncher.py
+            module: launcher
+          - app: EasyClassWebview
+            entry: EasyClassWebview.py
+            module: webview_service
+          - app: EasyClassWidgets
+            entry: EasyClassWidgets.py
+            module: widgets_service
+          - app: EasyClassPackageManager
+            entry: EasyClassPackageManager.py
+            module: packagemanager
+          - app: Randamer
+            entry: Randamer.py
+            module: randamer_app
     defaults:
       run:
         shell: pwsh
@@ -24,7 +48,9 @@ jobs:
         with:
           path: EasyClassDesktop
 
-      - name: Checkout randamer source from EasyClass
+      # Randamer 的 Nuitka 产物包含 ../randamer 目录，只有它需要上游源码。
+      - name: Checkout randamer source
+        if: matrix.app == 'Randamer'
         uses: actions/checkout@v4
         with:
           repository: Hespruina/EasyClass
@@ -32,14 +58,20 @@ jobs:
           token: ${{ secrets.EASYCLASS_PAT || github.token }}
 
       - name: Prepare sibling randamer directory
-        run: |
-          Move-Item -Path "_upstream/EasyClass/randamer" -Destination "randamer"
+        if: matrix.app == 'Randamer'
+        run: Move-Item -Path "_upstream/EasyClass/randamer" -Destination "randamer"
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           architecture: "x64"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: C:\Users\runneradmin\AppData\Local\pip\Cache
+          key: pip-win-py3.13-${{ hashFiles('EasyClassDesktop/.github/workflows/build-installer.yml') }}
 
       - name: Install Python dependencies
         run: |
@@ -49,6 +81,102 @@ jobs:
       - name: Validate Python syntax
         working-directory: EasyClassDesktop
         run: python -m compileall -q src packaging
+
+      # 增量判定：对该 app 的入口、模块、共享 SDK、构建脚本、workflow 和资源取 git 对象哈希。
+      # 任一相关源文件变化 → hash 变化 → dist 缓存未命中 → 重新编译该 app。
+      # 未变化的 app 命中 dist 缓存，完全跳过 Nuitka。
+      - name: Compute source hash
+        id: srchash
+        working-directory: EasyClassDesktop
+        run: |
+          $paths = @(
+            "HEAD:packaging/entries/${{ matrix.entry }}",
+            "HEAD:src/${{ matrix.module }}",
+            "HEAD:src/easyclass_sdk",
+            "HEAD:packaging/build.py",
+            "HEAD:.github/workflows/build-installer.yml",
+            "HEAD:resources"
+          )
+          $parts = foreach ($p in $paths) { git rev-parse $p }
+          if ("${{ matrix.app }}" -eq "Randamer") {
+            $randamer = Get-ChildItem -Path ../randamer -Recurse -File -ErrorAction SilentlyContinue |
+              Sort-Object FullName |
+              ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+            $parts += ($randamer -join '')
+          }
+          $combined = $parts -join "`n"
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($combined)
+          $hex = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+          $hash = $hex.Substring(0, 20)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "hash=$hash"
+          Write-Host "Source hash for ${{ matrix.app }}: $hash"
+
+      # 最终产物缓存：命中即完全跳过 Nuitka 编译（增量构建核心）。
+      - name: Restore dist cache
+        id: distcache
+        uses: actions/cache@v4
+        with:
+          path: EasyClassDesktop/build/nuitka/${{ matrix.app }}.dist
+          key: dist-${{ matrix.app }}-${{ steps.srchash.outputs.hash }}
+
+      # clcache 中间产物缓存：restore-keys 让同一 app 跨 commit 复用编译缓存。
+      - name: Restore clcache
+        if: steps.distcache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: EasyClassDesktop/build/clcache
+          key: clcache-${{ matrix.app }}-${{ steps.srchash.outputs.hash }}
+          restore-keys: |
+            clcache-${{ matrix.app }}-
+
+      - name: Build ${{ matrix.app }}
+        if: steps.distcache.outputs.cache-hit != 'true'
+        working-directory: EasyClassDesktop
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          NUITKA_JOBS: "4"
+        run: python packaging/build.py --only ${{ matrix.app }} --skip-installer
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.app }}-dist
+          path: EasyClassDesktop/build/nuitka/${{ matrix.app }}.dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    name: Assemble installer
+    runs-on: windows-latest
+    needs: build
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout EasyClassDesktop
+        uses: actions/checkout@v4
+        with:
+          path: EasyClassDesktop
+
+      - name: Checkout randamer source
+        uses: actions/checkout@v4
+        with:
+          repository: Hespruina/EasyClass
+          path: _upstream/EasyClass
+          token: ${{ secrets.EASYCLASS_PAT || github.token }}
+
+      - name: Prepare sibling randamer directory
+        run: Move-Item -Path "_upstream/EasyClass/randamer" -Destination "randamer"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: "x64"
 
       - name: Ensure Inno Setup
         run: |
@@ -66,12 +194,38 @@ jobs:
             Write-Host "Using Inno Setup: $iscc"
           }
 
-      - name: Build installer
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-dist"
+          path: EasyClassDesktop/_artifacts
+          merge-multiple: false
+
+      - name: Restore dist folders
+        working-directory: EasyClassDesktop
+        run: |
+          $apps = @(
+            "EasyCore",
+            "EasyClassLauncher",
+            "EasyClassWebview",
+            "EasyClassWidgets",
+            "EasyClassPackageManager",
+            "Randamer"
+          )
+          foreach ($app in $apps) {
+            $src = Join-Path "_artifacts" "$app-dist"
+            $dst = Join-Path "build/nuitka" "$app.dist"
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+          }
+          Get-ChildItem build/nuitka -Directory | Select-Object Name
+
+      - name: Assemble and build installer
         working-directory: EasyClassDesktop
         env:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
-        run: python packaging/build.py
+        run: python packaging/build.py --skip-build
 
       - name: Pack Randamer packages
         shell: pwsh

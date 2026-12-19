@@ -19,6 +19,7 @@ LOGIN_WINDOW_ID = "account_login"
 LOGIN_WINDOW_TITLE = "账号登录页"
 ACCOUNT_MODAL_WINDOW_ID = "account_modal"
 LOCAL_LISTS_WINDOW_ID = "local_lists"
+PREFIXES_MODAL_WINDOW_ID = "prefixes_modal"
 
 BRIDGE_JS = """
 (function(){
@@ -542,7 +543,7 @@ class WebviewService:
                 modal_parent=modal_parent, persist=persist,
                 modal_reload=modal_reload, modal_close_js=modal_close_js,
             )
-            if entry.modal_parent:
+            if entry.modal_parent and window_id == LOGIN_WINDOW_ID:
                 try:
                     win._ec_login_parent = entry.modal_parent
                 except Exception:
@@ -785,6 +786,37 @@ class WebviewService:
         )
         log.info("已打开本地名单模态窗口 -> %s", url)
 
+    def open_prefixes_modal(self, parent_tool: str, parent_window_id: str):
+        with self._lock:
+            existing = self._windows.get(parent_tool, {}).get(PREFIXES_MODAL_WINDOW_ID)
+        if existing is not None:
+            try:
+                self.focus_window(parent_tool, PREFIXES_MODAL_WINDOW_ID)
+            except Exception:
+                pass
+            return
+        info = easycore.ensure()
+        url = f"http://127.0.0.1:{int(info['port'])}/prefixes"
+        self.create_window(
+            parent_tool,
+            {
+                "window_id": PREFIXES_MODAL_WINDOW_ID,
+                "url": url,
+                "title": "播报前缀",
+                "width": 820,
+                "height": 700,
+                "min_width": 640,
+                "min_height": 520,
+                "capabilities": ["window", "account"],
+                "persist": False,
+                "on_top": True,
+                "_modal_parent": [parent_tool, parent_window_id],
+                "_modal_reload": False,
+                "_modal_close_js": "window.__EASYCLASS_PREFIXES_CHANGED__ && window.__EASYCLASS_PREFIXES_CHANGED__()",
+            },
+        )
+        log.info("已打开播报前缀模态窗口 -> %s", url)
+
     def use_local_list_modal(self, tool_id: str, window_id: str, payload: dict):
         with self._lock:
             entry = self._windows.get(tool_id, {}).get(window_id)
@@ -976,6 +1008,11 @@ class WebviewService:
                 if "localLists" not in capabilities and "account" not in capabilities:
                     return {"ok": False, "error": "未声明能力: localLists"}
                 self.open_local_lists_modal(tool_id, window_id)
+                return {"ok": True}
+            if method == "openPrefixes":
+                if "account" not in capabilities and "localLists" not in capabilities:
+                    return {"ok": False, "error": "未声明能力: account"}
+                self.open_prefixes_modal(tool_id, window_id)
                 return {"ok": True}
             if method == "useLocalList":
                 if "localLists" not in capabilities:

@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>播报前缀</title>
+<style>
+:root{
+  --bg:#0f1419; --surface:#161d24; --surface-2:#1c242d; --surface-3:#232e39;
+  --border:#29333e; --border-strong:#3b4854;
+  --text:#e7edf3; --text-muted:#93a1b0; --text-faint:#7e8b98;
+  --accent:#45f3ff; --accent-ink:#062329; --accent-tint:rgba(69,243,255,.10); --accent-line:rgba(69,243,255,.42);
+  --success:#46b17b; --success-tint:rgba(70,177,123,.12);
+  --danger:#e5655f; --danger-tint:rgba(229,101,95,.10);
+  --r-sm:4px; --r:8px; --r-modal:16px;
+  --shadow:0 16px 40px rgba(0,0,0,.5);
+  --font-ui:'Noto Sans SC',-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --font-mono:'SFMono-Regular',Consolas,monospace;
+}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{font-family:var(--font-ui);font-size:14px;line-height:1.6;color:var(--text);background:var(--bg);overflow:hidden}
+::selection{background:rgba(69,243,255,.28);color:#fff}
+button,input{font-family:inherit}
+button{cursor:pointer}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:4px}
+.topbar{height:64px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 24px;background:var(--surface);border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand-mark{width:36px;height:36px;border-radius:var(--r);background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0}
+.brand-mark img{width:100%;height:100%;object-fit:cover;display:block}
+.brand-title{font-size:17px;font-weight:600;line-height:1.3}
+.brand-sub{font-size:12px;color:var(--text-muted)}
+.wrap{height:calc(100vh - 64px);overflow-y:auto;padding:24px;max-width:900px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:18px 20px}
+.card h3{font-size:14px;font-weight:600;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.count{font-size:11.5px;color:var(--text-faint);font-family:var(--font-mono);font-weight:400}
+.add-row{display:flex;gap:8px;margin-bottom:14px}
+.add-row input{flex:1;height:34px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--text);padding:0 10px;font-size:13px;outline:none}
+.add-row input:focus{border-color:var(--accent-line)}
+.list{display:flex;flex-direction:column;gap:8px}
+.item{display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r);font-size:13px}
+.item .txt{flex:1;min-width:0;word-break:break-all;color:var(--text)}
+.item .hint{font-size:11px;color:var(--text-faint);margin-left:8px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 12px;border-radius:var(--r-sm);border:1px solid transparent;font-size:12.5px;font-weight:500;white-space:nowrap;transition:.15s}
+.btn-primary{background:var(--accent);color:var(--accent-ink)}
+.btn-primary:hover{filter:brightness(1.06)}
+.btn-ghost{background:var(--surface-2);border-color:var(--border);color:var(--text)}
+.btn-ghost:hover{border-color:var(--border-strong);background:var(--surface-3)}
+.btn-danger{background:var(--danger-tint);border-color:rgba(229,101,95,.3);color:var(--danger)}
+.btn-danger:hover{background:rgba(229,101,95,.18)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.empty{padding:18px;text-align:center;color:var(--text-faint);font-size:12.5px;border:1px dashed var(--border);border-radius:var(--r)}
+.msg{display:none;padding:10px 12px;border-radius:var(--r-sm);font-size:12.5px}
+.msg.show{display:block}
+.msg.error{background:var(--danger-tint);border:1px solid rgba(229,101,95,.35);color:#f19a95}
+.toast-wrap{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:8px;z-index:200}
+.toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--text);border-radius:var(--r);padding:9px 14px;font-size:12.5px;box-shadow:var(--shadow)}
+.toast.ok{border-color:rgba(70,177,123,.5)}
+.toast.err{border-color:rgba(229,101,95,.55)}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark"><img src="/logo.png" alt="" onerror="this.parentNode.textContent='易'"></div>
+    <div>
+      <div class="brand-title">播报前缀</div>
+      <div class="brand-sub">管理易点名抽中后显示的播报消息前缀，修改会同步到云端账号</div>
+    </div>
+  </div>
+  <button class="btn btn-ghost" id="closeBtn">关闭</button>
+</header>
+
+<div class="wrap">
+  <div class="msg error" id="errorMsg"></div>
+
+  <div class="card">
+    <h3>自定义前缀 <span class="count" id="customCount">0</span></h3>
+    <div class="add-row">
+      <input type="text" id="newPrefixInput" maxlength="500" placeholder="输入新前缀，可用 {name} 代表被点到的同学，例如：{name} 同学，请回答问题">
+      <button class="btn btn-primary" id="addPrefixBtn">添加</button>
+    </div>
+    <div class="list" id="customList"></div>
+  </div>
+
+  <div class="card">
+    <h3>系统默认前缀 <span class="count" id="defaultCount">0</span></h3>
+    <div class="list" id="defaultList"></div>
+  </div>
+
+  <div class="card">
+    <h3>已屏蔽的默认前缀 <span class="count" id="blockedCount">0</span></h3>
+    <div class="list" id="blockedList"></div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+(function(){
+  const $ = (id) => document.getElementById(id);
+  let data = { defaults: [], customs: [], blocked: [] };
+
+  function toast(text, kind){
+    const el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    el.textContent = text;
+    $('toastWrap').appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .25s'; setTimeout(() => el.remove(), 260); }, 2600);
+  }
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  async function api(path, options){
+    const res = await fetch(path, Object.assign({credentials:'same-origin'}, options || {}));
+    let body = null;
+    try { body = await res.json(); } catch(e) {}
+    return { ok: res.ok, status: res.status, data: body };
+  }
+  function showError(text){
+    const el = $('errorMsg');
+    el.textContent = text || '';
+    el.classList.toggle('show', !!text);
+  }
+
+  function render(){
+    const customs = data.customs || [];
+    const defaults = data.defaults || [];
+    const blocked = data.blocked || [];
+    $('customCount').textContent = customs.length;
+    $('defaultCount').textContent = defaults.length;
+    $('blockedCount').textContent = blocked.length;
+
+    $('customList').innerHTML = customs.length
+      ? customs.map(p => `<div class="item">
+          <div class="txt">${esc(p.text)}</div>
+          <button class="btn btn-danger" data-act="del-custom" data-id="${p.id}">删除</button>
+        </div>`).join('')
+      : '<div class="empty">还没有自定义前缀</div>';
+
+    $('defaultList').innerHTML = defaults.length
+      ? defaults.map(p => `<div class="item">
+          <div class="txt">${esc(p.text)}</div>
+          <button class="btn btn-ghost" data-act="block" data-md5="${esc(p.md5)}">屏蔽</button>
+        </div>`).join('')
+      : '<div class="empty">暂无可用默认前缀</div>';
+
+    $('blockedList').innerHTML = blocked.length
+      ? blocked.map(p => `<div class="item">
+          <div class="txt">${esc(p.text)}</div>
+          <button class="btn btn-ghost" data-act="unblock" data-md5="${esc(p.md5)}">恢复</button>
+        </div>`).join('')
+      : '<div class="empty">没有已屏蔽的默认前缀</div>';
+
+    document.querySelectorAll('[data-act]').forEach(btn => btn.addEventListener('click', onAction));
+  }
+
+  async function loadPrefixes(){
+    showError('');
+    const r = await api('/api/local-prefixes');
+    if(!r.ok || !r.data){
+      const err = (r.data && r.data.error) || (r.status === 401 ? '请先在账户中心登录云端账号' : '加载前缀失败');
+      showError(err);
+      data = { defaults: [], customs: [], blocked: [] };
+      render();
+      return;
+    }
+    data = {
+      defaults: r.data.defaults || [],
+      customs: r.data.customs || [],
+      blocked: r.data.blocked || []
+    };
+    render();
+  }
+
+  async function onAction(ev){
+    const btn = ev.currentTarget;
+    const act = btn.dataset.act;
+    if(act === 'del-custom'){
+      const id = btn.dataset.id;
+      if(!confirm('确定要删除这条自定义前缀吗？')) return;
+      btn.disabled = true;
+      const r = await api('/api/local-prefixes/' + encodeURIComponent(id), { method: 'DELETE' });
+      if(r.ok){ toast('已删除', 'ok'); await loadPrefixes(); }
+      else { btn.disabled = false; toast((r.data && r.data.error) || '删除失败', 'err'); }
+    } else if(act === 'block'){
+      const md5 = btn.dataset.md5;
+      btn.disabled = true;
+      const r = await api('/api/local-prefixes/block', {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ md5 })
+      });
+      if(r.ok){ toast('已屏蔽', 'ok'); await loadPrefixes(); }
+      else { btn.disabled = false; toast((r.data && r.data.error) || '屏蔽失败', 'err'); }
+    } else if(act === 'unblock'){
+      const md5 = btn.dataset.md5;
+      btn.disabled = true;
+      const r = await api('/api/local-prefixes/unblock', {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ md5 })
+      });
+      if(r.ok){ toast('已恢复', 'ok'); await loadPrefixes(); }
+      else { btn.disabled = false; toast((r.data && r.data.error) || '恢复失败', 'err'); }
+    }
+  }
+
+  async function addPrefix(){
+    const input = $('newPrefixInput');
+    const text = input.value.trim();
+    if(!text){ toast('请输入前缀内容', 'err'); return; }
+    const btn = $('addPrefixBtn');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/local-prefixes', {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ text })
+      });
+      if(r.ok){
+        input.value = '';
+        toast('已添加', 'ok');
+        await loadPrefixes();
+      } else {
+        toast((r.data && r.data.error) || '添加失败', 'err');
+      }
+    } finally { btn.disabled = false; }
+  }
+  $('addPrefixBtn').addEventListener('click', addPrefix);
+  $('newPrefixInput').addEventListener('keydown', (ev) => { if(ev.key === 'Enter'){ ev.preventDefault(); addPrefix(); } });
+  $('closeBtn').addEventListener('click', async () => {
+    try {
+      if(window.easyclass && window.easyclass.call){ await window.easyclass.call('window.close', {}); return; }
+    } catch(e) {}
+    window.close();
+  });
+
+  loadPrefixes();
+})();
+</script>
+</body>
+</html>

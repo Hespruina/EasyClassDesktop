@@ -83,9 +83,12 @@ ADAPTER_JS_TEMPLATE = """
     }
   } catch(e) {}
 
-  // 遥控/云名单 WebSocket 直连云端（主备自动切换），不在本地生成 code 或转发指令
+  // 遥控/云名单 WebSocket：桌面端优先连接本地 EasyCore 常驻中继（复用其云端长连接），在线模式直连云端
   window.getWsUrl = function(params){
     var query = new URLSearchParams(params || {}).toString();
+    if (window.__EASYCLASS_LOCAL_WS_URL__) {
+      return window.__EASYCLASS_LOCAL_WS_URL__ + (query ? '?' + query : '');
+    }
     return window.__EASYCLASS_CLOUD_WS_BASE__ + '/api/randamer/ws' + (query ? '?' + query : '');
   };
 
@@ -283,10 +286,20 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
         srv = self.server
         # 桌面环境标记必须在页面脚本执行前注入，H5 据此切换为 EasyClassDesktop 模式
         if "window.__EASYCLASS_DESKTOP__" not in html:
+            relay_ws = ""
+            try:
+                info = paths.read_runtime("easycore") or {}
+                if info.get("port"):
+                    relay_ws = f"ws://127.0.0.1:{int(info['port'])}/api/randamer/relay-ws"
+            except Exception:
+                relay_ws = ""
+            env_script = srv.env_script[:-len("</script>")] + (
+                f"window.__EASYCLASS_LOCAL_WS_URL__={json.dumps(relay_ws, ensure_ascii=False)};</script>"
+            )
             if "<head>" in html:
-                html = html.replace("<head>", "<head>\n" + srv.env_script, 1)
+                html = html.replace("<head>", "<head>\n" + env_script, 1)
             else:
-                html = srv.env_script + "\n" + html
+                html = env_script + "\n" + html
         inject = '<script src="/__easyclass/adapter.js"></script>'
         if inject not in html:
             if "</body>" in html:

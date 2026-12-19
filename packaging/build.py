@@ -5,6 +5,11 @@
   python packaging/build.py --skip-installer
   python packaging/build.py --only EasyCore,EasyClassLauncher
   python packaging/build.py --skip-build    # 仅组装安装目录 / 包 / 安装器
+  NUITKA_JOBS=4 python packaging/build.py   # 显式指定 C 编译并行数（CI 用）
+
+编译缓存：MSVC 下 Nuitka 使用内联 clcache 缓存 C 编译产物，缓存目录由
+CLCACHE_DIR 环境变量控制（Nuitka 没有 --cache-dir 参数）。本脚本默认指向
+build/clcache，CI 可覆盖为 actions/cache 的目录以复用编译中间产物。
 """
 import argparse
 import os
@@ -20,6 +25,7 @@ ENTRIES = ROOT / "packaging" / "entries"
 BUILD_DIR = ROOT / "build" / "nuitka"
 DIST = ROOT / "dist"
 INSTALL_STAGE = DIST / "install"
+CLCACHE_DIR = ROOT / "build" / "clcache"
 
 
 def _find_iscc() -> Path:
@@ -103,9 +109,13 @@ def build_app(name: str):
         "--msvc=latest",
         "--assume-yes-for-downloads",
         f"--output-dir={BUILD_DIR}",
+        "--lto=no",
         "--windows-console-mode=" + spec.get("console", "disable"),
         f"--windows-icon-from-ico={spec['icon']}",
     ]
+    jobs = os.environ.get("NUITKA_JOBS", "").strip()
+    if jobs:
+        cmd.append(f"--jobs={jobs}")
     cmd += spec.get("plugins", [])
     for src, dest in spec.get("data", []):
         cmd.append(f"--include-data-dir={src}={dest}")
@@ -114,6 +124,9 @@ def build_app(name: str):
     cmd.append(str(ENTRIES / spec["entry"]))
     env = dict(**os.environ)
     env["PYTHONPATH"] = str(SRC) + ((";" + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
+    # clcache 默认落在用户目录，CI 每次 runner 都是干净的；显式指向工作区目录，
+    # 让 actions/cache 能持久化。只设默认值，不覆盖外部显式指定的 CLCACHE_DIR。
+    env.setdefault("CLCACHE_DIR", str(CLCACHE_DIR))
     run(cmd, cwd=ROOT, env=env)
 
 

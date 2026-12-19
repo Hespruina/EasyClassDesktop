@@ -169,6 +169,7 @@ class LocalCoreState:
         self._cloud_connected = None
         self._prefer_http_next = False
         self._tools_count = 0
+        self.randamer_relay = None
         self.ws_hub = WsHub()
         self._last_user_published = None
         self.stall_tracker = RequestStallTracker()
@@ -755,6 +756,12 @@ def create_app(state: LocalCoreState) -> Flask:
 
         return send_from_directory(web_dir, "local_lists.html")
 
+    @app.route("/prefixes")
+    def prefixes_page():
+        from flask import send_from_directory
+
+        return send_from_directory(web_dir, "prefixes.html")
+
     @app.route("/favicon.ico")
     def favicon():
         from flask import send_from_directory
@@ -805,6 +812,33 @@ def create_app(state: LocalCoreState) -> Flask:
             pass
         finally:
             state.ws_hub.remove(ws)
+
+    @sock.route("/api/randamer/relay-ws")
+    def randamer_relay_ws(ws):
+        relay = state.randamer_relay
+        if relay is None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            return
+        sub = relay.add_subscriber(ws)
+        if sub is None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            return
+        try:
+            while True:
+                msg = ws.receive(timeout=30)
+                if msg is None:
+                    continue
+                relay.handle_client_message(sub, msg)
+        except Exception:
+            pass
+        finally:
+            relay.remove_subscriber(sub)
 
     @app.route("/api/user/info")
     def user_info():
@@ -1106,6 +1140,54 @@ def create_app(state: LocalCoreState) -> Flask:
         _set_active_list_id(list_id)
         detail["active"] = True
         return jsonify({"success": True, "list": detail})
+
+    # ---------- 播报前缀（代理到云端 EasyCore） ----------
+    def _forward_prefix_api(method, path, payload=None, query=""):
+        body = b""
+        headers = {}
+        if payload is not None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        try:
+            result = state.cloud_forward(method, path, query, headers, body)
+        except TimeoutError:
+            return jsonify({"success": False, "error": "云端请求超时"}), 504
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": f"云端请求失败: {exc}"}), 502
+        raw = result.get("body") or b""
+        data = None
+        if raw:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
+                data = {"success": False, "error": raw.decode("utf-8", "replace")[:200]}
+        if not isinstance(data, dict):
+            data = {"success": False, "error": "云端返回格式异常"}
+        status = int(result.get("status") or 502)
+        return jsonify(data), status
+
+    @app.route("/api/local-prefixes", methods=["GET"])
+    def local_prefixes_get():
+        return _forward_prefix_api("GET", "/api/prefixes")
+
+    @app.route("/api/local-prefixes", methods=["POST"])
+    def local_prefixes_add():
+        body = request.get_json(silent=True) or {}
+        return _forward_prefix_api("POST", "/api/prefixes", {"text": body.get("text") or ""})
+
+    @app.route("/api/local-prefixes/<int:prefix_id>", methods=["DELETE"])
+    def local_prefixes_delete(prefix_id):
+        return _forward_prefix_api("DELETE", f"/api/prefixes/{int(prefix_id)}")
+
+    @app.route("/api/local-prefixes/block", methods=["POST"])
+    def local_prefixes_block():
+        body = request.get_json(silent=True) or {}
+        return _forward_prefix_api("POST", "/api/prefixes/block", {"md5": body.get("md5") or ""})
+
+    @app.route("/api/local-prefixes/unblock", methods=["POST"])
+    def local_prefixes_unblock():
+        body = request.get_json(silent=True) or {}
+        return _forward_prefix_api("POST", "/api/prefixes/unblock", {"md5": body.get("md5") or ""})
 
     @app.route("/api/shutdown", methods=["POST"])
     def shutdown():
