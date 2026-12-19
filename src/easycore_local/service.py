@@ -2,7 +2,7 @@
 
 账号不是本地账号：本地 EasyCore 只保存云端账号登录后获得的云端会话 Cookie，
 通过专用的云端 app WebSocket 长连接同步登录态，并代为工具转发云端请求（云名单等）。
-对云端的任何请求超时统一为 30 秒。
+云端连接超时 5 秒、读写超时 15 秒，主备地址自动切换/对冲请求。
 """
 import base64
 import http.client
@@ -20,11 +20,12 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from flask import Flask, jsonify, redirect, request
 
-from easyclass_sdk import cloud, paths
+from easyclass_sdk import cloud, log as log_mod, paths
 
 log = logging.getLogger("easycore_local")
 APP_VERSION = "1.0.0"
-CLOUD_TIMEOUT = 30.0
+CLOUD_CONNECT_TIMEOUT = 5.0
+CLOUD_TIMEOUT = 15.0
 
 GUEST_USER = {
     "user_id": 0,
@@ -134,7 +135,7 @@ class LocalCoreState:
             conn.execute("DELETE FROM settings WHERE key=?", (key,))
             conn.commit()
 
-    # ---------- 云端 HTTP（统一 30s 超时） ----------
+    # ---------- 云端 HTTP（连接 5s / 读写 15s 超时） ----------
     def _cloud_base(self) -> str:
         return cloud.active_base() or paths.load_config()["cloud_base"].rstrip("/")
 
@@ -172,8 +173,12 @@ class LocalCoreState:
         if with_session and session_id:
             headers["Cookie"] = f"{cookie_name}={session_id}"
         conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(host, port, timeout=timeout)
+        connect_timeout = min(float(timeout), CLOUD_CONNECT_TIMEOUT)
+        conn = conn_cls(host, port, timeout=connect_timeout)
         try:
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
             conn.request(method.upper(), target, body=body if body else None, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
@@ -193,19 +198,49 @@ class LocalCoreState:
         return status, out_headers, raw, set_cookies, cookie_name
 
     def _cloud_http_raw(self, method: str, path: str, body: bytes = b"", content_type: str = None,
-                        timeout: float = CLOUD_TIMEOUT, with_session: bool = True):
-        """向云端发请求并返回 (status, headers_dict, raw_bytes)，默认超时 30s；主地址不可用时自动切换备用地址。"""
-        (status, out_headers, raw, set_cookies, cookie_name), _base = cloud.run(
-            lambda base: self._cloud_http_once(
-                base, method, path, body, content_type, timeout, with_session
-            )
+                        timeout: float = CLOUD_TIMEOUT, with_session: bool = True,
+                        prefer_primary: bool = False, prefer_base: str = None, hedge: bool = False):
+        """向云端发请求并返回 (status, headers_dict, raw_bytes)；主地址不可用或过慢时自动切换备用地址。"""
+        attempt = lambda base: self._cloud_http_once(  # noqa: E731
+            base, method, path, body, content_type, timeout, with_session
         )
+        preferred = None
+        if prefer_primary:
+            preferred = cloud.primary_base()
+        elif prefer_base:
+            preferred = str(prefer_base).rstrip("/")
+        if preferred:
+            bases = cloud.bases()
+            if not bases:
+                raise cloud.CloudUnavailableError("未配置云端地址")
+            order = [preferred] + [b for b in bases if b.rstrip("/") != preferred] if preferred in [b.rstrip("/") for b in bases] else bases
+            last_exc = None
+            result = None
+            for base in order:
+                try:
+                    result = attempt(base)
+                except Exception as exc:  # noqa: BLE001
+                    if not cloud.is_retryable(exc):
+                        raise
+                    last_exc = exc
+                    cloud.mark_failure(base)
+                    continue
+                cloud.mark_success(base)
+                break
+            if result is None:
+                raise last_exc or cloud.CloudUnavailableError("云端请求失败")
+        elif hedge:
+            result, _base = cloud.run_hedged(attempt)
+        else:
+            result, _base = cloud.run(attempt)
+        status, out_headers, raw, set_cookies, cookie_name = result
         self._store_set_cookies(cookie_name, set_cookies)
         return status, out_headers, raw
 
     def _cloud_request(self, method: str, subpath: str, payload=None,
-                       timeout: float = CLOUD_TIMEOUT, with_session: bool = True):
-        """请求云端 JSON 接口（默认 30s 超时），自动捕获云端下发的会话 Cookie。"""
+                       timeout: float = CLOUD_TIMEOUT, with_session: bool = True,
+                       prefer_primary: bool = False, prefer_base: str = None, hedge: bool = False):
+        """请求云端 JSON 接口，自动捕获云端下发的会话 Cookie。"""
         body = b""
         content_type = None
         if payload is not None:
@@ -213,7 +248,8 @@ class LocalCoreState:
             content_type = "application/json"
         status, _, raw = self._cloud_http_raw(
             method, "/" + subpath.lstrip("/"), body=body, content_type=content_type,
-            timeout=timeout, with_session=with_session,
+            timeout=timeout, with_session=with_session, prefer_primary=prefer_primary,
+            prefer_base=prefer_base, hedge=hedge,
         )
         data = None
         if raw:
@@ -280,7 +316,7 @@ class LocalCoreState:
                     log.warning("通过云端长连接获取用户失败：%s", exc)
 
         try:
-            status, data = self._cloud_request("GET", "/api/user/info", timeout=CLOUD_TIMEOUT)
+            status, data = self._cloud_request("GET", "/api/user/info", timeout=CLOUD_TIMEOUT, hedge=True)
             self._last_cloud_error = None
             self._cloud_connected = True
             if status == 200 and isinstance(data, dict) and isinstance(data.get("user"), dict):
@@ -316,7 +352,18 @@ class LocalCoreState:
         self.invalidate_user_cache()
         callback = f"http://127.0.0.1:{self.port}/api/cloud/auth/callback"
         query = urlencode({"redirect": callback, "state": state})
-        return f"{self._cloud_base()}/desktop-login?{query}"
+        # 登录入口使用当前可用地址（主/备均可），避免主地址不可用时卡在登录页；
+        # SSO 授权 URL 的 redirect_uri 与登录成功回调的域名改写由 Webview 导航拦截处理。
+        login_base = cloud.active_base() or cloud.primary_base() or self._cloud_base()
+        self.set_setting("cloud_login_base", login_base)
+        try:
+            paths.write_json_atomic(
+                paths.runtime_dir() / "cloud_login_base.json",
+                {"base": login_base, "ts": time.time()},
+            )
+        except Exception:
+            pass
+        return f"{login_base}/desktop-login?{query}"
 
     def complete_cloud_login(self, code: str, state: str):
         expected = self.get_setting("cloud_login_state") or ""
@@ -329,8 +376,10 @@ class LocalCoreState:
             raise ValueError("登录状态已失效，请重新点击登录")
         if not code:
             raise ValueError("缺少云端授权码")
+        login_base = self.get_setting("cloud_login_base") or cloud.primary_base()
         status, data = self._cloud_request(
-            "POST", "/api/desktop-auth/exchange", payload={"code": code}, timeout=CLOUD_TIMEOUT, with_session=False
+            "POST", "/api/desktop-auth/exchange", payload={"code": code}, timeout=CLOUD_TIMEOUT,
+            with_session=False, prefer_base=login_base,
         )
         if status != 200 or not isinstance(data, dict) or not data.get("success"):
             message = data.get("error") if isinstance(data, dict) else "云端授权失败"
@@ -345,6 +394,11 @@ class LocalCoreState:
         self._save_user(user)
         self.delete_setting("cloud_login_state")
         self.delete_setting("cloud_login_state_at")
+        self.delete_setting("cloud_login_base")
+        try:
+            (paths.runtime_dir() / "cloud_login_base.json").unlink(missing_ok=True)
+        except Exception:
+            pass
         log.info("云端账号登录成功：%s (%s)", user.get("username"), user.get("user_id"))
         self._notify_link_session_changed()
         return user
@@ -473,6 +527,7 @@ def create_app(state: LocalCoreState) -> Flask:
         app.json.ensure_ascii = False
     except Exception:
         pass
+    log_mod.install_flask_action_logger(app, "easycore")
 
     @app.after_request
     def _no_cache(resp):
@@ -591,7 +646,7 @@ def create_app(state: LocalCoreState) -> Flask:
         try:
             result = state.cloud_forward(method, path, query, headers, body)
         except TimeoutError:
-            return jsonify({"success": False, "error": "云端请求超时(30s)"}), 504
+            return jsonify({"success": False, "error": f"云端请求超时({int(CLOUD_TIMEOUT)}s)"}), 504
         except Exception as exc:  # noqa: BLE001
             log.warning("云端转发失败 %s %s: %s", method, path, exc)
             return jsonify({"success": False, "error": f"云端请求失败: {exc}"}), 502

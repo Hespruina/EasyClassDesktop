@@ -4,3 +4,6 @@ build/
 dist/
 *.log
 .venv/
+test/testing-env/
+test/testing-logs/
+test/.testing-env-backup-*/

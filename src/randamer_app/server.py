@@ -143,7 +143,7 @@ class CloudProxy:
     """所有云端 API 请求均转交本地 EasyCore 代为请求云端。
 
     本地 EasyCore 通过专用 app WebSocket 长连接把请求发往云端执行（低延迟），
-    同时由云端会话鉴权；连接不可用时本地 EasyCore 内部会以 HTTP(30s) 回退。
+    同时由云端会话鉴权；连接不可用时本地 EasyCore 内部会自动回退 HTTP 并切换主备地址。
     """
 
     def __init__(self, cloud_base: str):

@@ -7,6 +7,7 @@ import socket
 import socketserver
 import threading
 import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import webview
 
@@ -35,6 +36,151 @@ BRIDGE_JS = """
 
 def _encode(obj) -> bytes:
     return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _login_started_on_backup(backup) -> bool:
+    if not backup or not backup.netloc:
+        return False
+    target_netloc = backup.netloc.lower()
+    try:
+        data = paths.read_json(paths.runtime_dir() / "cloud_login_base.json", None)
+        if isinstance(data, dict) and data.get("base"):
+            base = str(data["base"]).rstrip("/")
+            if urlsplit(base).netloc.lower() == target_netloc:
+                return True
+            return False
+    except Exception:
+        pass
+    try:
+        from easyclass_sdk import cloud
+
+        active = cloud.active_base()
+        if active:
+            return urlsplit(active.rstrip("/")).netloc.lower() == target_netloc
+    except Exception:
+        pass
+    return False
+
+
+def rewrite_cloud_login_navigation(url: str):
+    """登录流程导航地址改写：
+    1. SSO 授权 URL 内的 redirect_uri 强制指向主地址（SSO 只认主域名）；
+    2. 若本次登录入口走备用地址，SSO 登录成功后回跳主地址 /callback 时改写为备用 CF 域名，
+       绕过可能不可用、超时的主地址。
+    """
+    if not url:
+        return url
+    bases = paths.cloud_bases()
+    if not bases:
+        return url
+    try:
+        primary = urlsplit(bases[0].rstrip("/"))
+        backup = urlsplit(bases[1].rstrip("/")) if len(bases) > 1 else None
+        parsed = urlsplit(url)
+    except Exception:
+        return url
+    if not parsed.scheme or not parsed.netloc:
+        return url
+
+    # 1) SSO 授权 URL 中的 redirect_uri 参数改为主地址
+    if parsed.query:
+        params = parse_qsl(parsed.query, keep_blank_values=True)
+        changed = False
+        new_params = []
+        for key, value in params:
+            if key == "redirect_uri" and value:
+                try:
+                    target = urlsplit(value)
+                except Exception:
+                    target = None
+                if target and target.netloc and target.netloc.lower() in (
+                    primary.netloc.lower(),
+                    backup.netloc.lower() if backup else primary.netloc.lower(),
+                ):
+                    fixed = urlunsplit(
+                        (primary.scheme, primary.netloc, target.path, target.query, target.fragment)
+                    )
+                    if fixed != value:
+                        value = fixed
+                        changed = True
+            new_params.append((key, value))
+        if changed:
+            query = urlencode(new_params)
+            return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+
+    # 2) 登录入口走备用地址时，SSO 登录成功后回跳主地址 callback 改写为备用地址
+    if backup and backup.netloc and parsed.hostname:
+        primary_prefix = primary.path.rstrip("/")
+        callback_path = f"{primary_prefix}/callback"
+        if (
+            parsed.netloc.lower() == primary.netloc.lower()
+            and parsed.path.rstrip("/") == callback_path
+            and _login_started_on_backup(backup)
+        ):
+            backup_prefix = backup.path.rstrip("/")
+            rest = parsed.path[len(primary_prefix):] if primary_prefix and parsed.path.startswith(primary_prefix) else parsed.path
+            new_path = backup_prefix + rest
+            return urlunsplit((backup.scheme or parsed.scheme, backup.netloc, new_path, parsed.query, parsed.fragment))
+    return url
+
+
+def install_cloud_login_navigation_rewrite():
+    """包装 pywebview EdgeChromium 的 NavigationStarting 事件，实现登录导航地址改写。"""
+    if os.name != "nt":
+        return
+    try:
+        from webview.platforms import edgechromium
+    except Exception as exc:  # noqa: BLE001
+        log.warning("加载 pywebview EdgeChromium 后端失败，跳过登录地址改写: %s", exc)
+        return
+    cls = getattr(edgechromium, "EdgeChrome", None)
+    if cls is None or getattr(cls, "_easyclass_login_rewrite", False):
+        return
+    original = cls.on_navigation_start
+
+    def _on_navigation_start(self, sender, args):
+        try:
+            try:
+                old_url = str(args.Uri)
+            except Exception:
+                old_url = str(args.get_Uri())
+            new_url = rewrite_cloud_login_navigation(old_url)
+            if new_url and new_url != old_url:
+                try:
+                    args.Cancel = True
+                except Exception:
+                    args.set_Cancel(True)
+                log.info("登录导航地址改写：%s -> %s", old_url, new_url)
+                sender.CoreWebView2.Navigate(new_url)
+                return
+        except Exception:
+            log.exception("登录导航地址改写失败")
+        return original(self, sender, args)
+
+    cls.on_navigation_start = _on_navigation_start
+
+    original_request = getattr(cls, "on_web_resource_request", None)
+
+    def _on_web_resource_request(self, sender, args):
+        try:
+            request = getattr(args, "Request", None)
+            if request is not None:
+                old_uri = str(request.Uri)
+                new_uri = rewrite_cloud_login_navigation(old_uri)
+                if new_uri and new_uri != old_uri:
+                    log.info("登录资源请求地址改写：%s -> %s", old_uri, new_uri)
+                    try:
+                        request.Uri = new_uri
+                    except Exception:
+                        request.set_Uri(new_uri)
+        except Exception:
+            log.exception("登录资源请求地址改写失败")
+        if original_request is not None:
+            return original_request(self, sender, args)
+
+    if original_request is not None:
+        cls.on_web_resource_request = _on_web_resource_request
+    cls._easyclass_login_rewrite = True
 
 
 class ManagedWindow:
@@ -670,6 +816,7 @@ def run_webview_service(max_instances: int = 4):
     )
     storage = paths.app_data_dir() / "webview_profile"
     storage.mkdir(parents=True, exist_ok=True)
+    install_cloud_login_navigation_rewrite()
     webview.start(
         func=service.start_and_wait,
         gui="edgechromium",

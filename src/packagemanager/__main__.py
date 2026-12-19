@@ -32,6 +32,10 @@ def main(argv=None) -> int:
     p_install.add_argument("--install-root", default="")
     p_install.add_argument("--zip-file", default="")
 
+    p_test = sub.add_parser("test-sources")
+    p_test.add_argument("--package-id", required=True)
+    p_test.add_argument("--catalog-url", default="")
+
     p_uninstall = sub.add_parser("uninstall")
     p_uninstall.add_argument("--package-id", required=True)
     p_uninstall.add_argument("--install-root", default="")
@@ -46,6 +50,10 @@ def main(argv=None) -> int:
         if args.command == "install":
             catalog_url = args.catalog_url or f"{cloud.active_base() or paths.load_config()['cloud_base']}/api/packages"
             installer.install(args.package_id, catalog_url, install_root, zip_file=args.zip_file or None)
+        elif args.command == "test-sources":
+            catalog_url = args.catalog_url or f"{cloud.active_base() or paths.load_config()['cloud_base']}/api/packages"
+            results = installer.test_download_sources(args.package_id, catalog_url)
+            return 0 if any(r.get("ok") for r in results) else 1
         elif args.command == "uninstall":
             installer.uninstall(args.package_id, install_root)
         return 0

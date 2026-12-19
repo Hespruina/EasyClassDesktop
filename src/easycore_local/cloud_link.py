@@ -19,7 +19,9 @@ from easyclass_sdk import cloud, paths
 
 log = logging.getLogger("easycore_local.cloud_link")
 
-CLOUD_TIMEOUT = 30.0
+CLOUD_TIMEOUT = 15.0
+WS_CONNECT_TIMEOUT = 8.0
+WS_PING_TIMEOUT = 15.0
 HEARTBEAT_INTERVAL = 20.0
 
 
@@ -93,7 +95,7 @@ class CloudLink:
         cookie = self._cookie_header()
         if cookie:
             return cookie
-        # 没有云端会话时先通过 HTTP 向云端领取游客会话（超时 30s）
+        # 没有云端会话时先通过 HTTP 向云端领取游客会话
         try:
             self.state.get_user(force=True, use_link=False)
         except Exception:
@@ -118,10 +120,10 @@ class CloudLink:
                         ws = ws_connect(
                             self._ws_url(base),
                             additional_headers={"Cookie": cookie},
-                            open_timeout=CLOUD_TIMEOUT,
+                            open_timeout=WS_CONNECT_TIMEOUT,
                             close_timeout=5,
                             ping_interval=20,
-                            ping_timeout=CLOUD_TIMEOUT,
+                            ping_timeout=WS_PING_TIMEOUT,
                             max_size=32 * 1024 * 1024,
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -297,7 +299,7 @@ class CloudLink:
             if not self._send_json(ws, data):
                 raise ConnectionError("云端长连接发送失败")
             if not evt.wait(timeout):
-                raise TimeoutError("云端请求超时(30s)")
+                raise TimeoutError(f"云端请求超时({int(timeout)}s)")
             if "error" in holder:
                 raise ConnectionError(holder["error"])
             return holder.get("result")

@@ -13,7 +13,7 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 from werkzeug.serving import make_server
 
-from easyclass_sdk import cloud, easycore, ipc, paths, process, widgets
+from easyclass_sdk import cloud, easycore, ipc, log as log_mod, paths, process, widgets
 from easyclass_sdk.webview_client import WebviewSession
 
 log = logging.getLogger("launcher")
@@ -107,6 +107,7 @@ class LauncherService:
             app.json.ensure_ascii = False
         except Exception:
             pass
+        log_mod.install_flask_action_logger(app, "launcher")
 
         @app.after_request
         def _no_cache(resp):
@@ -349,7 +350,11 @@ class LauncherService:
         error = None
 
         def _fetch(base: str):
-            resp = requests.get(f"{base}/api/packages", timeout=30, headers={"Accept": "application/json"})
+            resp = requests.get(
+                f"{base}/api/packages",
+                timeout=(5, 15),
+                headers={"Accept": "application/json"},
+            )
             if resp.status_code in (502, 503, 504):
                 raise cloud.CloudUnavailableError(f"云端返回异常状态: {resp.status_code}")
             resp.raise_for_status()
@@ -378,7 +383,7 @@ class LauncherService:
             return result
 
         try:
-            packages, _base = cloud.run(_fetch)
+            packages, _base = cloud.run_hedged(_fetch, hedge_delay=1.5)
         except Exception as exc:  # noqa: BLE001
             error = f"无法连接云端 EasyCore：{exc}"
         with self._catalog_lock:
@@ -442,19 +447,21 @@ class LauncherService:
     def _run_package_manager(self, task):
         mode = task["mode"]
         package_id = task["package_id"]
-        exe = paths.core_exe("EasyClassPackageManager")
-        if not exe.exists():
-            self._update_task(task, status="error", error=f"找不到 EasyClassPackageManager：{exe}", message="安装程序缺失")
+        try:
+            base_cmd, cwd = paths.service_command("packagemanager")
+        except FileNotFoundError as exc:
+            self._update_task(task, status="error", error=str(exc), message="安装程序缺失")
             return
         cloud_base = cloud.active_base() or paths.load_config()["cloud_base"]
-        args = [str(exe), mode, "--package-id", package_id, "--install-root", str(paths.apps_dir())]
+        args = [*base_cmd, mode, "--package-id", package_id, "--install-root", str(paths.apps_dir())]
         if mode == "install":
             args += ["--catalog-url", f"{cloud_base}/api/packages"]
-        log.info("启动 PackageManager: %s", " ".join(args))
+        log.info("启动 PackageManager: %s", " ".join(str(a) for a in args))
         try:
             proc = subprocess.Popen(
-                args,
-                cwd=str(exe.parent),
+                [str(a) for a in args],
+                cwd=str(cwd),
+                env=paths.source_env(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -463,6 +470,7 @@ class LauncherService:
                 bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            process.record_test_pid(proc.pid)
         except Exception as exc:  # noqa: BLE001
             self._update_task(task, status="error", error=str(exc), message="无法启动安装程序")
             return
@@ -474,6 +482,7 @@ class LauncherService:
                 for line in proc.stderr:
                     if line.strip():
                         err_lines.append(line.strip())
+                        log.warning("PackageManager stderr: %s", line.strip())
             except Exception:
                 pass
 
@@ -484,6 +493,7 @@ class LauncherService:
                 line = line.strip()
                 if not line:
                     continue
+                log.info("PackageManager 事件: %s", line)
                 try:
                     evt = json.loads(line)
                 except Exception:
@@ -525,7 +535,8 @@ class LauncherService:
         if not entry.exists():
             return False, f"入口文件不存在: {entry}"
         try:
-            process.spawn_detached(entry, [], cwd=entry.parent)
+            proc = process.spawn_detached(entry, [], cwd=entry.parent)
+            log.info("已启动应用 %s（PID=%s）: %s", package_id, proc.pid, entry)
             return True, None
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)

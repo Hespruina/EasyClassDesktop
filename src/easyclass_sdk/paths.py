@@ -98,6 +98,48 @@ def service_exe(service: str) -> Path:
     return core_exe(SERVICE_SPECS[service]["exe"])
 
 
+def source_root():
+    """源码直跑模式根目录（设置 EASYCLASS_SOURCE_ROOT 时生效）。"""
+    raw = os.environ.get("EASYCLASS_SOURCE_ROOT")
+    if not raw:
+        return None
+    try:
+        root = Path(raw).expanduser().resolve()
+    except Exception:
+        return None
+    return root if root.is_dir() else None
+
+
+def source_env(base=None) -> dict:
+    env = dict(base if base is not None else os.environ)
+    root = source_root()
+    if root:
+        src = str(root / "src")
+        existing = str(env.get("PYTHONPATH") or "")
+        parts = [p for p in existing.split(os.pathsep) if p]
+        if src not in parts:
+            parts.insert(0, src)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+        env.setdefault("PYTHONUNBUFFERED", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+def service_command(service: str):
+    """返回 (命令参数列表, 工作目录)：优先已安装可执行文件，源码直跑模式回退到源码入口。"""
+    spec = SERVICE_SPECS[service]
+    exe = service_exe(service)
+    args = list(spec.get("args") or [])
+    if exe.exists():
+        return [str(exe), *args], exe.parent
+    root = source_root()
+    if root:
+        entry = root / "packaging" / "entries" / f"{spec['exe']}.py"
+        if entry.is_file():
+            return [sys.executable, str(entry), *args], root
+    raise FileNotFoundError(f"找不到服务程序: {exe}")
+
+
 def resources_dir() -> Path:
     if COMPILED:
         return Path(sys.executable).resolve().parent / "resources"
