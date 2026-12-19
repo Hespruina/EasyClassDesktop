@@ -11,7 +11,7 @@ import time
 from . import paths
 
 SHUTDOWN_FILE = "shutdown.json"
-SHUTDOWN_TTL = 20.0
+SHUTDOWN_TTL = 30.0
 
 
 def _marker_path():
@@ -35,10 +35,18 @@ def request_shutdown(reason: str = "", by_pid: int = None) -> None:
 
 def clear_shutdown() -> None:
     """清理退出意图（用户重新启动会话时调用）。"""
-    try:
-        _marker_path().unlink(missing_ok=True)
-    except Exception:
-        pass
+    marker = _marker_path()
+    for _ in range(5):
+        try:
+            marker.unlink(missing_ok=True)
+            return
+        except Exception:
+            time.sleep(0.05)
+            try:
+                if not marker.exists():
+                    return
+            except Exception:
+                pass
 
 
 def shutdown_state():

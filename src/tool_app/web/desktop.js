@@ -49,11 +49,6 @@
       '.ec-source-badge{display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;line-height:1;padding:2px 6px;border-radius:999px;border:1px solid transparent;vertical-align:middle;flex-shrink:0;letter-spacing:.2px}',
       '.ec-source-badge.ec-source-local{color:#86efac;background:rgba(22,163,74,.16);border-color:rgba(74,222,128,.45)}',
       '.ec-source-badge.ec-source-cloud{color:#93c5fd;background:rgba(37,99,235,.16);border-color:rgba(96,165,250,.45)}',
-      '#ec-cloud-offline-banner{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483000;padding:6px 14px;border-radius:999px;background:rgba(120,53,15,.92);border:1px solid rgba(251,191,36,.45);color:#fde68a;font:12px/1.3 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 6px 18px rgba(0,0,0,.3);display:none}',
-      '#ec-cloud-offline-banner.show{display:block}',
-      '.ec-source-filter{display:inline-flex;align-items:center;gap:4px;padding:2px;border-radius:8px;background:rgba(15,23,42,.06);vertical-align:middle}',
-      '.ec-source-filter button{border:0;background:transparent;border-radius:6px;padding:3px 9px;font:12px/1.3 inherit;cursor:pointer;color:inherit;opacity:.75}',
-      '.ec-source-filter button.active{background:#2563eb;color:#fff;opacity:1}',
       '.ec-source-option-label{display:inline-flex;align-items:center;gap:6px}'
     ].join('\n');
     (document.head || document.documentElement).appendChild(style);
@@ -97,7 +92,6 @@
       cloudReadyResolved = true;
       cloudReadyResolve(available);
     }
-    updateCloudBanner();
     if (changed) {
       cloudListeners.forEach(function (fn) { try { fn(available); } catch (e) {} });
       try {
@@ -116,18 +110,6 @@
         return setCloudAvailable(!!(data && data.available));
       })
       .catch(function () { return setCloudAvailable(false); });
-  }
-
-  function updateCloudBanner() {
-    if (!usesDataMode) return;
-    var banner = document.getElementById('ec-cloud-offline-banner');
-    if (!banner) {
-      banner = document.createElement('div');
-      banner.id = 'ec-cloud-offline-banner';
-      banner.textContent = '云端暂不可用，当前仅显示本地数据';
-      (document.body || document.documentElement).appendChild(banner);
-    }
-    banner.classList.toggle('show', cloudStatusKnown && !cloudAvailable);
   }
 
   function scheduleCloudProbe() {
@@ -515,12 +497,8 @@
     injectStyle();
     if (document.body) {
       hideCloudHomeLinks();
-      updateCloudBanner();
     } else {
-      document.addEventListener('DOMContentLoaded', function () {
-        hideCloudHomeLinks();
-        updateCloudBanner();
-      });
+      document.addEventListener('DOMContentLoaded', hideCloudHomeLinks);
     }
     document.addEventListener('DOMContentLoaded', hideCloudHomeLinks);
     window.addEventListener('load', hideCloudHomeLinks);

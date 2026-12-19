@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 COMPILED = "__compiled__" in globals()
@@ -166,7 +167,21 @@ def write_json_atomic(path: Path, data) -> None:
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    # Windows 上目标文件正被其他进程读取时 os.replace 可能短暂失败，重试几次
+    last_err = None
+    for _ in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.03)
+    try:
+        tmp.unlink(missing_ok=True)
+    except Exception:
+        pass
+    if last_err is not None:
+        raise last_err
 
 
 def read_runtime(name: str):

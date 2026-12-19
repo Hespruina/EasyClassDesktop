@@ -292,13 +292,17 @@ def ensure_service(name: str, timeout: float = 30.0) -> dict:
         _clear_runtime(name)
 
         cmd, cwd = paths.service_command(name)
-        spawn_detached_command(
+        proc = spawn_detached_command(
             cmd,
             cwd=cwd,
             env=paths.source_env(),
             log_name=spec.get("exe") or name,
         )
         while time.time() < deadline:
+            if lifecycle.is_shutting_down():
+                log.warning("退出过程中阻止服务 %s 启动，结束新进程（PID=%s）", name, proc.pid)
+                kill_pid(proc.pid)
+                raise RuntimeError(f"EasyClass 正在退出，已取消拉起服务: {name}")
             if service_alive(name):
                 info = paths.read_runtime(name)
                 if info:

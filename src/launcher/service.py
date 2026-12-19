@@ -351,7 +351,7 @@ class LauncherService:
                 raise ipc.IpcError(err or "启动失败")
             return {"ok": True}
         if method == "shutdown":
-            threading.Thread(target=self._shutdown, name="launcher-shutdown", daemon=True).start()
+            threading.Thread(target=self._shutdown_guarded, name="launcher-shutdown", daemon=True).start()
             return {"ok": True}
         raise ipc.IpcError(f"未知方法: {method}")
 
@@ -893,6 +893,16 @@ class LauncherService:
             process.kill_pid(pid)
             process.wait_pid_exit(pid, 2.0)
 
+    def _shutdown_guarded(self):
+        try:
+            self._shutdown()
+        except Exception:
+            log.exception("EasyClass 关闭流程异常，强制结束 Launcher")
+            try:
+                os._exit(1)
+            except Exception:
+                pass
+
     def _shutdown(self):
         log.info("收到退出指令，正在关闭 EasyClass 桌面服务…")
         with self._lock:
@@ -967,23 +977,50 @@ class LauncherService:
                 self._ensure_pid_dead(info.get("pid"))
         except Exception:
             pass
+        # 兜底扫尾：退出过程中可能仍有并发拉起的核心服务（如刚启动尚未写入运行时的 Webview）
+        sweep_deadline = time.time() + 3.0
+        while time.time() < sweep_deadline:
+            remaining = False
+            for name in ("webview", "widgets", "localdata", "easycore"):
+                try:
+                    info = paths.read_runtime(name)
+                except Exception:
+                    info = None
+                if not info:
+                    continue
+                try:
+                    pid = int(info.get("pid") or 0)
+                except Exception:
+                    pid = 0
+                if pid > 0 and pid != os.getpid() and process.pid_alive(pid):
+                    remaining = True
+                    self._ensure_pid_dead(pid)
+            if not remaining:
+                break
+            time.sleep(0.2)
         try:
             if self._ipc_server:
                 self._ipc_server.shutdown()
         except Exception:
             pass
         time.sleep(0.2)
-        for name in ("launcher", "easycore", "localdata", "widgets", "webview"):
-            try:
-                info = paths.read_runtime(name)
-                if name == "launcher" or not info or not process.pid_alive(info.get("pid")):
-                    paths.runtime_file(name).unlink(missing_ok=True)
-            except Exception:
-                pass
+        for _ in range(6):
+            remaining = []
+            for name in ("launcher", "easycore", "localdata", "widgets", "webview"):
+                target = paths.runtime_file(name)
+                try:
+                    target.unlink(missing_ok=True)
+                except Exception:
+                    remaining.append(name)
+            if not remaining:
+                break
+            time.sleep(0.1)
         # 所有核心进程已结束，清理退出意图，避免影响用户下一次启动
         lifecycle.clear_shutdown()
         os._exit(0)
 
     def wait(self):
-        while not self._stop.wait(0.5):
-            pass
+        # 主线程必须存活到 _shutdown 完成（_shutdown 末尾通过 os._exit 退出进程）；
+        # 不能复用 self._stop，否则 IPC 触发退出时主线程提前返回会中断清理流程。
+        while True:
+            time.sleep(0.5)
