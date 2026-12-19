@@ -98,6 +98,20 @@ jobs:
             Move-Item -Path "_upstream/EasyClass/EasyCore" -Destination "EasyCore"
           }
 
+      # 易字数模型统一从 Hugging Face 获取，不再使用 GitHub 上游仓库自带的 models 目录。
+      - name: Download textcounter model from Hugging Face
+        if: matrix.app == 'EasyCore'
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force "EasyCore/models" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "EasyCore/models/textcounter" | Out-Null
+          $url = "https://huggingface.co/Hespruina/EasyClass-TextCounter-v0.2/resolve/main/textcounter/model.onnx"
+          curl.exe -L --fail --retry 3 --retry-delay 2 -o "EasyCore/models/textcounter/model.onnx" $url
+          if ($LASTEXITCODE -ne 0) { throw "从 Hugging Face 下载易字数模型失败" }
+          $model = Get-Item "EasyCore/models/textcounter/model.onnx"
+          if ($model.Length -lt 1MB) { throw "易字数模型文件异常：$($model.Length) bytes" }
+          Write-Host ("已从 Hugging Face 获取模型：{0} bytes，sha256={1}" -f $model.Length, (Get-FileHash $model.FullName -Algorithm SHA256).Hash.ToLower())
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
