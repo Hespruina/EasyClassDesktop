@@ -42,7 +42,7 @@ def main() -> int:
             "pid": os.getpid(),
             "port": state.port,
             "started_at": time.time(),
-            "version": "1.0.0",
+            "version": "0.0.1",
             "url": f"http://127.0.0.1:{state.port}",
         },
     )

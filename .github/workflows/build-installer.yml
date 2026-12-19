@@ -5,7 +5,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: build-installer-${{ github.ref }}
+  # 手动发布与 push 构建分开分组：push 不会取消正在进行的发布。
+  group: build-installer-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
@@ -346,3 +347,65 @@ jobs:
           path: EasyClassDesktop/dist/packages.zip
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: assemble
+    # 仅手动触发 workflow_dispatch 时自动发布 Release。
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout EasyClassDesktop
+        uses: actions/checkout@v4
+        with:
+          path: EasyClassDesktop
+
+      - name: Download installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: EasyClassDesktop-Setup-${{ github.sha }}
+          path: release-assets
+
+      - name: Download packages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ github.sha }}
+          path: release-assets
+
+      - name: Publish GitHub Release
+        working-directory: EasyClassDesktop
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^#define MyAppVersion "\([^"]*\)".*/\1/p' packaging/installer.iss | head -n 1 | tr -d '\r')"
+          if [ -z "$version" ]; then
+            echo "无法从 packaging/installer.iss 读取 MyAppVersion" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          title="EasyClass课易 ${tag}"
+          installer="../release-assets/EasyClassDesktop-Setup-${version}.exe"
+          packages="../release-assets/packages.zip"
+          for asset in "$installer" "$packages"; do
+            if [ ! -f "$asset" ]; then
+              echo "缺少发布产物: $asset" >&2
+              ls -la ../release-assets >&2 || true
+              exit 1
+            fi
+          done
+          echo "发布 ${tag}（commit ${GITHUB_SHA}）"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$installer" "$packages" --clobber
+          else
+            gh release create "$tag" "$installer" "$packages" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --generate-notes \
+              --latest
+          fi
+          gh release view "$tag"

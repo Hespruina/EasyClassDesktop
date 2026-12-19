@@ -509,14 +509,10 @@ def create_app(tool_id: str) -> Flask:
 
     @app.route("/easycore/login", methods=["GET"])
     def account_login_redirect():
-        return redirect(easycore.base_url() + "/")
+        return redirect(easycore.base_url() + "/account.html")
 
-    # ---------- 云端 API 代理 ----------
-    @app.route(
-        "/easycore/api/<path:subpath>",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
-    )
-    def cloud_api_proxy(subpath):
+    # ---------- 云端 API 代理（显式云端入口与兼容前缀） ----------
+    def _handle_cloud_proxy(subpath):
         query = request.query_string.decode("utf-8", "replace")
         headers = {}
         ct = request.headers.get("Content-Type")
@@ -526,6 +522,64 @@ def create_app(tool_id: str) -> Flask:
         timeout = 200.0 if subpath == "text-counter/count" else None
         status, content_type, location, raw = _proxy_cloud(request.method, subpath, query, headers, body, timeout=timeout)
         return _raw_response(status, content_type, raw, location=location)
+
+    @app.route(
+        "/easycore/api/<path:subpath>",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+    )
+    def cloud_api_proxy(subpath):
+        return _handle_cloud_proxy(subpath)
+
+    @app.route(
+        "/cloud-api/<path:subpath>",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+    )
+    def explicit_cloud_api_proxy(subpath):
+        """显式云端数据源 API（供合并列表/新建云端项目使用，不受当前数据源切换影响）。"""
+        return _handle_cloud_proxy(subpath)
+
+    @app.route("/api/desktop/cloud-status", methods=["GET"])
+    def desktop_cloud_status():
+        bases = []
+        try:
+            for cand in (cloud.active_base(), cloud.primary_base()):
+                if cand:
+                    bases.append(cand)
+        except Exception:
+            pass
+        try:
+            bases.extend(paths.cloud_bases())
+        except Exception:
+            pass
+        seen = set()
+        available = False
+        for base in bases:
+            base = str(base or "").rstrip("/")
+            if not base or base in seen:
+                continue
+            seen.add(base)
+            try:
+                req = urllib.request.Request(
+                    base + "/",
+                    headers={"User-Agent": "EasyClassDesktop/1.0", "Accept": "text/html"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    try:
+                        resp.read(16)
+                    except Exception:
+                        pass
+                    if 200 <= int(resp.status) < 500:
+                        available = True
+                        break
+            except urllib.error.HTTPError as exc:
+                # 4xx 说明云端可达
+                if 400 <= int(exc.code) < 500:
+                    available = True
+                    break
+            except Exception:
+                continue
+        return jsonify({"ok": True, "available": bool(available), "ts": time.time()})
 
     # ---------- 本地模式 API 代理 ----------
     @app.route(

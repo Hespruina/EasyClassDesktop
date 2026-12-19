@@ -217,7 +217,7 @@ def main(argv=None) -> int:
                     "url": f"http://127.0.0.1:{port}",
                     "data_dir": str(Path(args.data_dir).resolve()),
                     "started_at": time.time(),
-                    "version": "1.0.0",
+                    "version": "0.0.1",
                 },
             )
         while True:

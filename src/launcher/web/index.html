@@ -126,7 +126,7 @@ a{color:var(--accent);text-decoration:none}
   </div>
 
   <div class="footer">
-    <span>EasyClass Desktop <span id="launcherVersion">v1.0.0</span></span>
+    <span>EasyClass Desktop <span id="launcherVersion">v0.0.1</span></span>
   </div>
 </main>
 
@@ -243,7 +243,7 @@ a{color:var(--accent);text-decoration:none}
 
   function render(){
     if(!state) return;
-    $('launcherVersion').textContent = 'v' + ((state.launcher && state.launcher.version) || '1.0.0');
+    $('launcherVersion').textContent = 'v' + ((state.launcher && state.launcher.version) || '0.0.1');
     renderAccount();
     const installedList = state.installed || [];
     $('appCount').textContent = installedList.length ? installedList.length + ' 个应用' : '';

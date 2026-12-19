@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>本地名单</title>
+<title>名单管理</title>
 <style>
 :root{
   --bg:#0f1419; --surface:#161d24; --surface-2:#1c242d; --surface-3:#232e39;
@@ -14,6 +14,7 @@
   --warning:#d9a441; --warning-tint:rgba(217,164,65,.12);
   --danger:#e5655f; --danger-tint:rgba(229,101,95,.10);
   --male:#5aa9ff; --female:#ff8fbf;
+  --cloud:#5aa9ff; --cloud-tint:rgba(90,169,255,.12); --cloud-line:rgba(90,169,255,.5);
   --r-sm:4px; --r:8px; --r-modal:16px;
   --shadow:0 16px 40px rgba(0,0,0,.5);
   --font-ui:'Noto Sans SC',-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
@@ -52,6 +53,15 @@ button{cursor:pointer}
 .list-item-name{font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px;min-width:0}
 .list-item-name span.nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .active-badge{font-size:10px;font-weight:500;color:var(--accent);border:1px solid var(--accent-line);background:var(--accent-tint);border-radius:999px;padding:0 6px;flex-shrink:0}
+.source-badge{display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;line-height:1.5;border-radius:999px;padding:0 7px;flex-shrink:0;border:1px solid transparent;white-space:nowrap}
+.source-badge.local{color:var(--success);border-color:rgba(70,177,123,.45);background:var(--success-tint)}
+.source-badge.cloud{color:var(--cloud);border-color:var(--cloud-line);background:var(--cloud-tint)}
+.source-filter{display:flex;gap:6px;padding:0 14px 10px}
+.filter-btn{flex:1;height:26px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--text-muted);font-size:12px;transition:.15s}
+.filter-btn:hover:not(:disabled){border-color:var(--border-strong);color:var(--text)}
+.filter-btn.active{border-color:var(--accent-line);background:var(--accent-tint);color:var(--accent)}
+.filter-btn:disabled{opacity:.4;cursor:not-allowed}
+.cloud-offline-tip{margin:0 14px 10px;padding:7px 10px;border:1px solid rgba(217,164,65,.35);background:var(--warning-tint);color:var(--warning);border-radius:var(--r-sm);font-size:11.5px;line-height:1.5}
 .list-item-meta{font-size:11.5px;color:var(--text-faint);margin-top:2px}
 .side-empty{padding:30px 16px;text-align:center;color:var(--text-faint);font-size:12.5px}
 
@@ -114,6 +124,15 @@ button{cursor:pointer}
 .modal textarea{min-height:180px;line-height:1.6}
 .modal-hint{font-size:11.5px;color:var(--text-faint);margin-top:6px}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.source-picker{display:flex;flex-direction:column;gap:8px;margin:2px 0 12px}
+.source-option{display:flex;align-items:flex-start;gap:10px;width:100%;text-align:left;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r);padding:10px 12px;color:var(--text);transition:.15s}
+.source-option:hover:not(:disabled){border-color:var(--border-strong);background:var(--surface-3)}
+.source-option.active{border-color:var(--accent-line);background:var(--accent-tint)}
+.source-option:disabled{opacity:.42;cursor:not-allowed}
+.source-option-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.source-option-text strong{font-size:13px;font-weight:600}
+.source-option-text small{font-size:11.5px;color:var(--text-faint);line-height:1.5}
+.cloud-editor-note{padding:9px 24px;border-bottom:1px solid rgba(90,169,255,.3);background:var(--cloud-tint);color:#9cc9ff;font-size:12px;line-height:1.6}
 
 .toast-wrap{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:8px;z-index:200}
 .toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--text);border-radius:var(--r);padding:9px 14px;font-size:12.5px;box-shadow:var(--shadow);max-width:340px;animation:toast-in .2s ease}
@@ -127,8 +146,8 @@ button{cursor:pointer}
   <div class="brand">
     <div class="brand-mark"><img src="/logo.png" alt="" onerror="this.parentNode.textContent='易'"></div>
     <div>
-      <div class="brand-title">本地名单</div>
-      <div class="brand-sub">名单保存在本地 EasyCore，可随时切换使用</div>
+      <div class="brand-title">名单管理</div>
+      <div class="brand-sub">统一管理本地名单与云端名单；本地名单可设为当前使用</div>
     </div>
   </div>
   <div class="top-actions">
@@ -140,7 +159,13 @@ button{cursor:pointer}
 <div class="layout">
   <aside class="sidebar">
     <div class="side-head"><span>我的名单</span><span class="side-count" id="listCount">0</span></div>
-    <div class="batch-toolbar">
+    <div class="source-filter" id="sourceFilter">
+      <button type="button" class="filter-btn active" data-filter="all">全部</button>
+      <button type="button" class="filter-btn" data-filter="local">本地</button>
+      <button type="button" class="filter-btn" data-filter="cloud">云端</button>
+    </div>
+    <div class="cloud-offline-tip" id="cloudOfflineTip" style="display:none">云端暂不可用，仅显示本地名单</div>
+    <div class="batch-toolbar" id="batchToolbar">
       <label><input type="checkbox" id="selectAllLists">全选</label>
       <button class="btn btn-ghost btn-sm" id="batchExportTxtBtn" disabled>导出TXT</button>
       <button class="btn btn-ghost btn-sm" id="batchExportXlsxBtn" disabled>导出Excel</button>
@@ -151,14 +176,15 @@ button{cursor:pointer}
 
   <section class="editor">
     <div class="editor-empty" id="editorEmpty">
-      <div>暂无本地名单</div>
-      <small>点击右上角「新建名单」创建第一份本地名单</small>
+      <div>暂无名单</div>
+      <small>点击右上角「新建名单」创建本地或云端名单</small>
     </div>
     <div class="editor-inner" id="editorInner" style="display:none">
       <div class="editor-head">
         <div style="min-width:0;flex:1">
           <div class="editor-title-row">
             <input class="list-name-input" id="listNameInput" type="text" maxlength="60" placeholder="名单名称">
+            <span class="source-badge local" id="editorSourceBadge">本地</span>
           </div>
           <div class="editor-meta">
             <span id="listMeta">共 0 人</span>
@@ -167,11 +193,13 @@ button{cursor:pointer}
         </div>
         <div class="editor-actions">
           <button class="btn btn-primary btn-sm" id="useListBtn">使用它</button>
+          <button class="btn btn-primary btn-sm" id="saveListBtn" style="display:none">保存</button>
           <button class="btn btn-ghost btn-sm" id="exportTxtBtn">导出 TXT</button>
           <button class="btn btn-ghost btn-sm" id="exportXlsxBtn">导出 Excel</button>
           <button class="btn btn-danger btn-sm" id="deleteListBtn">删除名单</button>
         </div>
       </div>
+      <div class="cloud-editor-note" id="cloudNotice" style="display:none">云端名单仅支持编辑、保存与删除；「使用它」、导出与批量删除仅本地名单支持。</div>
       <div class="toolbar">
         <button class="btn btn-ghost btn-sm" id="addNameBtn">＋ 添加名字</button>
         <button class="btn btn-ghost btn-sm" id="batchAddNamesBtn">批量添加</button>
@@ -197,6 +225,17 @@ button{cursor:pointer}
 <div class="modal-mask" id="newListModal">
   <div class="modal">
     <h3>新建名单</h3>
+    <div class="source-picker" id="newListSourcePicker">
+      <button type="button" class="source-option active" data-source="local">
+        <span class="source-badge local">本地</span>
+        <span class="source-option-text"><strong>本地名单</strong><small>保存在本机 EasyCore，可设为当前名单并导出</small></span>
+      </button>
+      <button type="button" class="source-option" data-source="cloud">
+        <span class="source-badge cloud">云端</span>
+        <span class="source-option-text"><strong>云端名单</strong><small>保存在云端账号，需登录后使用</small></span>
+      </button>
+    </div>
+    <div class="modal-hint" id="cloudUnavailableHint" style="display:none;margin:0 0 12px">云端暂不可用，仅可创建本地名单</div>
     <input type="text" id="newListNameInput" maxlength="60" placeholder="输入名单名称，例如：高一（1）班">
     <div class="modal-actions">
       <button class="btn btn-ghost btn-sm" id="newListCancelBtn">取消</button>
@@ -243,11 +282,15 @@ button{cursor:pointer}
   const MAX_NAMES = 1000;
   const MAX_NAME_LEN = 20;
 
-  let lists = [];
-  let activeId = null;
+  let lists = [];        // 本地名单
+  let cloudLists = [];   // 云端名单
+  let cloudAvailable = true;
+  let sourceFilter = 'all'; // all | local | cloud
+  let activeId = null;   // 当前使用的本地名单 id
   let currentId = null;
-  let current = null; // {id,name,names,genders,active,updated_at}
-  let batchSelected = new Set();
+  let currentSource = null; // 'local' | 'cloud'
+  let current = null; // {id,name,names,genders,active,updated_at,source}
+  let batchSelected = new Set(); // 仅本地名单 id
   let multiSelectMode = false;
   let selectedNames = new Set();
   let editingName = null;
@@ -255,6 +298,8 @@ button{cursor:pointer}
   let dirty = false;
   let saving = false;
   let saveTimer = null;
+  let selectedNewListSource = 'local';
+  let creatingList = false;
 
   function toast(text, kind){
     const el = document.createElement('div');
@@ -267,13 +312,53 @@ button{cursor:pointer}
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
   async function api(path, options){
-    const res = await fetch(path, Object.assign({credentials:'same-origin'}, options || {}));
-    let data = null;
-    try { data = await res.json(); } catch(e) {}
-    return { ok: res.ok, status: res.status, data };
+    try {
+      const res = await fetch(path, Object.assign({credentials:'same-origin'}, options || {}));
+      let data = null;
+      try { data = await res.json(); } catch(e) {}
+      return { ok: res.ok, status: res.status, data };
+    } catch (e) {
+      return { ok: false, status: 0, data: null, error: (e && e.message) ? e.message : '网络错误' };
+    }
+  }
+  function apiError(r, fallback){
+    if (r && r.data){
+      if (typeof r.data.error === 'string' && r.data.error) return r.data.error;
+      if (typeof r.data.message === 'string' && r.data.message) return r.data.message;
+      if (typeof r.data.detail === 'string' && r.data.detail) return r.data.detail;
+    }
+    if (r && r.error) return r.error;
+    return fallback;
+  }
+  function isCloudOk(r){
+    if (!r || !r.ok) return false;
+    if (r.data && r.data.success === false) return false;
+    return true;
+  }
+  function normalizeCloudList(l){
+    if (!l || l.id == null) return null;
+    let count = 0;
+    if (l.item_count != null) count = Number(l.item_count);
+    else if (l.items_count != null) count = Number(l.items_count);
+    else if (l.count != null) count = Number(l.count);
+    return {
+      id: l.id,
+      name: l.name != null ? String(l.name) : '',
+      count: Number.isFinite(count) ? count : 0,
+      updated_at: l.updated_at || null
+    };
+  }
+  function isCurrent(source, id){
+    return !!current && currentSource === source && String(currentId) === String(id);
   }
   function normalizeGender(value){
     return (value === 'male' || value === 'female') ? value : null;
+  }
+  function normalizeCloudGender(value){
+    if (value === 'male' || value === 'female') return value;
+    if (value == null) return null;
+    const key = String(value).trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(GENDER_LABEL_MAP, key) ? GENDER_LABEL_MAP[key] : null;
   }
   function parseNameWithGender(line){
     const raw = String(line || '').trim();
@@ -313,12 +398,25 @@ button{cursor:pointer}
   }
 
   // ---------- 列表侧栏 ----------
+  function renderSourceFilter(){
+    if (!cloudAvailable && sourceFilter === 'cloud') sourceFilter = 'all';
+    document.querySelectorAll('.filter-btn').forEach(btn => {
+      const f = btn.dataset.filter;
+      const disabled = f === 'cloud' && !cloudAvailable;
+      btn.disabled = disabled;
+      btn.classList.toggle('active', sourceFilter === f);
+    });
+    const tip = $('cloudOfflineTip');
+    if (tip) tip.style.display = cloudAvailable ? 'none' : '';
+  }
+
   function updateBatchToolbar(){
-    const total = lists.length;
+    const selectable = sourceFilter === 'cloud' ? [] : lists;
+    const total = selectable.length;
     const selectedValid = new Set();
     batchSelected.forEach(id => { if (lists.some(l => l.id === id)) selectedValid.add(id); });
     batchSelected = selectedValid;
-    const count = batchSelected.size;
+    const count = selectable.filter(l => batchSelected.has(l.id)).length;
     $('batchExportTxtBtn').disabled = count === 0;
     $('batchExportXlsxBtn').disabled = count === 0;
     $('batchDeleteListsBtn').disabled = count === 0;
@@ -330,28 +428,51 @@ button{cursor:pointer}
 
   function renderListItems(){
     const box = $('listItems');
-    $('listCount').textContent = String(lists.length);
-    if (!lists.length){
-      box.innerHTML = '<div class="side-empty">还没有本地名单<br>点击右上角「新建名单」创建</div>';
+    renderSourceFilter();
+    const localVisible = sourceFilter === 'cloud' ? [] : lists;
+    const cloudVisible = (sourceFilter === 'local' || !cloudAvailable) ? [] : cloudLists;
+    const batchToolbar = $('batchToolbar');
+    if (batchToolbar) batchToolbar.style.display = sourceFilter === 'cloud' ? 'none' : 'flex';
+    $('listCount').textContent = String(localVisible.length + cloudVisible.length);
+    if (!localVisible.length && !cloudVisible.length){
+      let emptyHtml;
+      if (sourceFilter === 'cloud' && !cloudAvailable) emptyHtml = '<div class="side-empty">云端暂不可用</div>';
+      else if (sourceFilter === 'cloud') emptyHtml = '<div class="side-empty">还没有云端名单<br>点击右上角「新建名单」创建</div>';
+      else if (sourceFilter === 'local') emptyHtml = '<div class="side-empty">还没有本地名单<br>点击右上角「新建名单」创建</div>';
+      else emptyHtml = '<div class="side-empty">还没有名单<br>点击右上角「新建名单」创建</div>';
+      box.innerHTML = emptyHtml;
       updateBatchToolbar();
       return;
     }
-    box.innerHTML = lists.map(item => {
+    const localHtml = localVisible.map(item => {
       const checked = batchSelected.has(item.id) ? 'checked' : '';
       const activeCls = item.id === activeId ? ' active' : '';
       const badge = item.id === activeId ? '<span class="active-badge">当前使用</span>' : '';
-      return `<div class="list-item${activeCls}" data-id="${item.id}">
-        <input type="checkbox" class="list-check" data-check-id="${item.id}" ${checked}>
+      return `<div class="list-item${activeCls}" data-source="local" data-id="${esc(item.id)}">
+        <input type="checkbox" class="list-check" data-check-id="${esc(item.id)}" ${checked}>
         <div class="list-item-main">
-          <div class="list-item-name"><span class="nm">${esc(item.name)}</span>${badge}</div>
-          <div class="list-item-meta">${item.count} 人</div>
+          <div class="list-item-name"><span class="nm">${esc(item.name)}</span><span class="source-badge local">本地</span>${badge}</div>
+          <div class="list-item-meta">${item.count || 0} 人</div>
         </div>
       </div>`;
     }).join('');
+    const cloudHtml = cloudVisible.map(item => {
+      const curCls = isCurrent('cloud', item.id) ? ' active' : '';
+      return `<div class="list-item${curCls}" data-source="cloud" data-id="${esc(item.id)}">
+        <div class="list-item-main">
+          <div class="list-item-name"><span class="nm">${esc(item.name)}</span><span class="source-badge cloud">云端</span></div>
+          <div class="list-item-meta">${item.count || 0} 人</div>
+        </div>
+      </div>`;
+    }).join('');
+    box.innerHTML = localHtml + cloudHtml;
     box.querySelectorAll('.list-item').forEach(el => {
       el.addEventListener('click', (ev) => {
         if (ev.target && ev.target.classList && ev.target.classList.contains('list-check')) return;
-        selectList(Number(el.dataset.id));
+        const source = el.dataset.source === 'cloud' ? 'cloud' : 'local';
+        const rawId = el.dataset.id;
+        const id = source === 'local' ? Number(rawId) : rawId;
+        selectList(source, id);
       });
     });
     box.querySelectorAll('.list-check').forEach(cb => {
@@ -375,7 +496,22 @@ button{cursor:pointer}
       });
     }
     renderListItems();
-    if (current && current.id === saved.id){
+    if (isCurrent('local', saved.id)){
+      $('listMeta').textContent = `共 ${current.names.length} 人`;
+    }
+  }
+
+  function updateCloudSummary(id, name, count, updatedAt){
+    const idx = cloudLists.findIndex(l => String(l.id) === String(id));
+    if (idx >= 0){
+      cloudLists[idx] = Object.assign({}, cloudLists[idx], {
+        name: name != null ? name : cloudLists[idx].name,
+        count: count != null ? count : cloudLists[idx].count,
+        updated_at: updatedAt || cloudLists[idx].updated_at
+      });
+    }
+    renderListItems();
+    if (isCurrent('cloud', id)){
       $('listMeta').textContent = `共 ${current.names.length} 人`;
     }
   }
@@ -392,38 +528,68 @@ button{cursor:pointer}
     dirty = true;
     scheduleSave();
   }
+  async function saveCloudCurrent(id, payload){
+    const base = `/cloud-api/lists/${encodeURIComponent(id)}`;
+    const nameRes = await api(base, {
+      method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name: payload.name })
+    });
+    if (!isCloudOk(nameRes)) throw new Error(apiError(nameRes, '云端重命名失败'));
+    const items = payload.names.map((n, i) => ({ name: n, gender: normalizeGender(payload.genders[i]) }));
+    const itemsRes = await api(`${base}/items`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ items })
+    });
+    if (!isCloudOk(itemsRes)) throw new Error(apiError(itemsRes, '云端保存失败'));
+    return (nameRes.data && nameRes.data.list) || (itemsRes.data && itemsRes.data.list) || null;
+  }
   async function saveCurrent(){
-    if (!current || !dirty) return;
+    if (!current) return true;
+    if (!dirty) return true;
     if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
-    if (saving) return;
+    if (saving) return true;
     dirty = false;
     saving = true;
     setSaveState('保存中…');
+    const targetSource = currentSource;
     const targetId = current.id;
     const payload = { name: current.name, names: current.names.slice(), genders: current.genders.slice() };
+    let ok = false;
     try {
-      const r = await api(`/api/local-lists/${targetId}`, {
-        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
-      });
-      if (!r.ok || !r.data || !r.data.success){
-        throw new Error((r.data && r.data.error) || '保存失败');
+      if (targetSource === 'cloud'){
+        const saved = await saveCloudCurrent(targetId, payload);
+        ok = true;
+        if (isCurrent('cloud', targetId)){
+          if (saved && saved.name) current.name = saved.name;
+          if (saved && saved.updated_at) current.updated_at = saved.updated_at;
+          if (document.activeElement !== $('listNameInput')) $('listNameInput').value = current.name;
+        }
+        updateCloudSummary(targetId, payload.name, payload.names.length, saved && saved.updated_at);
+        setSaveState('已保存');
+      } else {
+        const r = await api(`/api/local-lists/${targetId}`, {
+          method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+        });
+        if (!r.ok || !r.data || !r.data.success){
+          throw new Error(apiError(r, '保存失败'));
+        }
+        ok = true;
+        const saved = r.data.list;
+        if (isCurrent('local', targetId)){
+          current.name = saved.name;
+          current.updated_at = saved.updated_at;
+          if (document.activeElement !== $('listNameInput')) $('listNameInput').value = saved.name;
+        }
+        updateListSummary(saved);
+        setSaveState('已自动保存');
       }
-      const saved = r.data.list;
-      if (current && current.id === targetId){
-        current.name = saved.name;
-        current.updated_at = saved.updated_at;
-        if (document.activeElement !== $('listNameInput')) $('listNameInput').value = saved.name;
-      }
-      updateListSummary(saved);
-      setSaveState('已自动保存');
     } catch (e) {
       dirty = true;
       setSaveState('保存失败');
-      toast(e.message || '保存失败', 'err');
+      toast((e && e.message) || '保存失败', 'err');
     } finally {
       saving = false;
-      if (dirty && current) scheduleSave();
+      if (ok && dirty && current && currentSource === targetSource && String(current.id) === String(targetId)) scheduleSave();
     }
+    return ok;
   }
   async function flushSave(){
     if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
@@ -431,16 +597,29 @@ button{cursor:pointer}
     while (current && (dirty || saving) && guard < 40){
       guard++;
       if (saving){ await new Promise(r => setTimeout(r, 60)); continue; }
-      await saveCurrent();
+      const ok = await saveCurrent();
+      if (!ok) return false;
     }
+    return !dirty;
   }
 
   // ---------- 编辑器渲染 ----------
   function renderHeader(){
     if (!current) return;
+    const isCloud = currentSource === 'cloud';
     $('listNameInput').value = current.name;
     $('listMeta').textContent = `共 ${current.names.length} 人`;
     $('useListBtn').disabled = current.names.length === 0;
+    $('useListBtn').style.display = isCloud ? 'none' : '';
+    $('exportTxtBtn').style.display = isCloud ? 'none' : '';
+    $('exportXlsxBtn').style.display = isCloud ? 'none' : '';
+    $('saveListBtn').style.display = isCloud ? '' : 'none';
+    $('cloudNotice').style.display = isCloud ? '' : 'none';
+    const badge = $('editorSourceBadge');
+    if (badge){
+      badge.textContent = isCloud ? '云端' : '本地';
+      badge.className = 'source-badge ' + (isCloud ? 'cloud' : 'local');
+    }
     $('multiSelectBtn').textContent = multiSelectMode ? '退出多选' : '多选';
   }
   function renderNameBatchBar(){
@@ -624,50 +803,149 @@ button{cursor:pointer}
   }
 
   // ---------- 加载 / 切换名单 ----------
-  async function loadLists(initial){
-    const r = await api('/api/local-lists');
-    if (!r.ok || !r.data || !r.data.success){ toast('读取本地名单失败', 'err'); return; }
-    lists = r.data.lists || [];
-    activeId = r.data.active_id != null ? Number(r.data.active_id) : null;
-    // 清理已经不存在的批量选择
-    batchSelected.forEach(id => { if (!lists.some(l => l.id === id)) batchSelected.delete(id); });
-    renderListItems();
-    if (initial){
-      if (activeId && lists.some(l => l.id === activeId)){
-        await selectList(activeId, true);
-      } else if (lists.length){
-        await selectList(lists[0].id, true);
-      } else {
-        currentId = null; current = null; renderEditor();
+  async function loadCloudLists(){
+    try {
+      const r = await api('/cloud-api/lists');
+      if (!r.ok || !r.data || r.data.success === false || !Array.isArray(r.data.lists)){
+        cloudAvailable = false;
+        cloudLists = [];
+        return false;
       }
-    } else if (currentId && lists.some(l => l.id === currentId)){
-      // 当前名单仍在，保留
-    } else if (lists.length){
-      await selectList(activeId && lists.some(l => l.id === activeId) ? activeId : lists[0].id, true);
-    } else {
-      currentId = null; current = null; renderEditor();
+      cloudLists = r.data.lists.map(normalizeCloudList).filter(Boolean);
+      cloudAvailable = true;
+      return true;
+    } catch (e) {
+      cloudAvailable = false;
+      cloudLists = [];
+      return false;
     }
   }
-  async function selectList(id, skipFlush){
-    if (!skipFlush) await flushSave();
-    if (currentId === id && current) return;
-    const r = await api(`/api/local-lists/${id}`);
-    if (!r.ok || !r.data || !r.data.success){
-      toast('读取名单失败', 'err');
-      return;
+  function clearCurrent(){
+    if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
+    currentId = null;
+    currentSource = null;
+    current = null;
+    dirty = false;
+    saving = false;
+    multiSelectMode = false;
+    selectedNames.clear();
+    editingName = null;
+    addingName = false;
+    renderListItems();
+    renderEditor();
+  }
+  function currentStillExists(){
+    if (!current) return false;
+    if (currentSource === 'cloud'){
+      return cloudAvailable && cloudLists.some(l => String(l.id) === String(currentId));
     }
-    currentId = id;
-    current = r.data.list;
-    current.names = Array.isArray(current.names) ? current.names.slice() : [];
-    current.genders = genderArrayFromMap(current.names, current.genders);
+    return lists.some(l => String(l.id) === String(currentId));
+  }
+  function resetEditorTransient(){
+    if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
     multiSelectMode = false;
     selectedNames.clear();
     editingName = null;
     addingName = false;
     dirty = false;
     setSaveState('已保存');
+  }
+  async function loadLists(initial){
+    const localReq = api('/api/local-lists');
+    const cloudReq = loadCloudLists();
+    const r = await localReq;
+    await cloudReq;
+    if (!r.ok || !r.data || !r.data.success){ toast('读取本地名单失败', 'err'); return; }
+    lists = r.data.lists || [];
+    activeId = r.data.active_id != null ? Number(r.data.active_id) : null;
+    // 清理已经不存在的批量选择
+    batchSelected.forEach(id => { if (!lists.some(l => l.id === id)) batchSelected.delete(id); });
+    if (!cloudAvailable && sourceFilter === 'cloud') sourceFilter = 'all';
+    renderListItems();
+    if (!cloudAvailable && initial) toast('云端暂不可用，仅显示本地名单');
+    if (initial){
+      if (activeId && lists.some(l => l.id === activeId)){
+        await selectList('local', activeId, true);
+      } else if (lists.length){
+        await selectList('local', lists[0].id, true);
+      } else if (cloudLists.length){
+        await selectList('cloud', cloudLists[0].id, true);
+      } else {
+        clearCurrent();
+      }
+    } else if (currentStillExists()){
+      // 当前名单仍在，保留
+    } else if (lists.length){
+      await selectList('local', activeId && lists.some(l => l.id === activeId) ? activeId : lists[0].id, true);
+    } else if (cloudLists.length){
+      await selectList('cloud', cloudLists[0].id, true);
+    } else {
+      clearCurrent();
+    }
+  }
+  async function selectLocalList(id){
+    const r = await api(`/api/local-lists/${encodeURIComponent(id)}`);
+    if (!r.ok || !r.data || !r.data.success){
+      toast(apiError(r, '读取名单失败'), 'err');
+      return;
+    }
+    currentId = id;
+    currentSource = 'local';
+    current = r.data.list;
+    current.source = 'local';
+    current.names = Array.isArray(current.names) ? current.names.slice() : [];
+    current.genders = genderArrayFromMap(current.names, current.genders);
+    resetEditorTransient();
     renderListItems();
     renderEditor();
+  }
+  async function selectCloudList(id){
+    const r = await api(`/cloud-api/lists/${encodeURIComponent(id)}`);
+    if (!isCloudOk(r) || !r.data || (!r.data.list && !Array.isArray(r.data.items))){
+      toast(apiError(r, '读取云端名单失败'), 'err');
+      return;
+    }
+    const detail = r.data;
+    const listInfo = detail.list || {};
+    const items = Array.isArray(detail.items) ? detail.items : [];
+    const names = [];
+    const genders = [];
+    items.forEach(it => {
+      const nm = it && it.name != null ? String(it.name) : '';
+      if (!nm) return;
+      names.push(nm);
+      genders.push(normalizeCloudGender(it && it.gender));
+    });
+    currentId = listInfo.id != null ? listInfo.id : id;
+    currentSource = 'cloud';
+    current = {
+      id: currentId,
+      name: listInfo.name != null ? String(listInfo.name) : '',
+      names,
+      genders,
+      count: names.length,
+      active: false,
+      updated_at: listInfo.updated_at || null,
+      source: 'cloud'
+    };
+    resetEditorTransient();
+    renderListItems();
+    renderEditor();
+  }
+  async function selectList(source, id, skipFlush){
+    if (!skipFlush){
+      const saved = await flushSave();
+      if (!saved){
+        toast('当前名单保存失败，请重试后再切换', 'err');
+        return;
+      }
+    }
+    if (isCurrent(source, id)){
+      renderListItems();
+      return;
+    }
+    if (source === 'cloud') await selectCloudList(id);
+    else await selectLocalList(id);
   }
 
   // ---------- 导出 ----------
@@ -681,6 +959,7 @@ button{cursor:pointer}
   }
   async function exportSingle(format){
     if (!current) return;
+    if (currentSource !== 'local'){ toast('仅本地名单支持导出', 'err'); return; }
     await flushSave();
     triggerDownload(`/api/local-lists/${current.id}/export?format=${format}`);
   }
@@ -691,28 +970,85 @@ button{cursor:pointer}
   }
 
   // ---------- 顶部与侧栏事件 ----------
-  $('newListBtn').addEventListener('click', () => {
+  function renderSourcePicker(){
+    const activeSource = (!cloudAvailable || selectedNewListSource !== 'cloud') ? 'local' : 'cloud';
+    document.querySelectorAll('#newListSourcePicker .source-option').forEach(btn => {
+      const isCloud = btn.dataset.source === 'cloud';
+      const disabled = isCloud && !cloudAvailable;
+      btn.disabled = disabled;
+      btn.classList.toggle('active', btn.dataset.source === activeSource);
+    });
+    const hint = $('cloudUnavailableHint');
+    if (hint) hint.style.display = cloudAvailable ? 'none' : '';
+  }
+  function openNewListModal(){
+    if (!cloudAvailable) selectedNewListSource = 'local';
+    renderSourcePicker();
     $('newListNameInput').value = '';
     $('newListModal').classList.add('show');
     setTimeout(() => $('newListNameInput').focus(), 30);
+  }
+  $('newListBtn').addEventListener('click', openNewListModal);
+  document.querySelectorAll('#newListSourcePicker .source-option').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      selectedNewListSource = btn.dataset.source === 'cloud' ? 'cloud' : 'local';
+      renderSourcePicker();
+    });
   });
   $('newListCancelBtn').addEventListener('click', () => $('newListModal').classList.remove('show'));
   $('newListModal').addEventListener('click', (ev) => { if (ev.target === $('newListModal')) $('newListModal').classList.remove('show'); });
   async function createNewList(){
+    if (creatingList) return;
     const name = $('newListNameInput').value.trim();
     if (!name){ toast('请输入名单名称', 'err'); return; }
-    if (lists.some(l => l.name.toLowerCase() === name.toLowerCase())){ toast('已存在同名名单', 'err'); return; }
-    const r = await api('/api/local-lists', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ name, names: [], genders: [] })
-    });
-    if (!r.ok || !r.data || !r.data.success){ toast((r.data && r.data.error) || '创建失败', 'err'); return; }
-    $('newListModal').classList.remove('show');
-    await flushSave();
-    currentId = null; current = null;
-    await loadLists(false);
-    await selectList(r.data.list.id, true);
-    toast('已创建名单', 'ok');
+    const source = (!cloudAvailable || selectedNewListSource !== 'cloud') ? 'local' : 'cloud';
+    const dupPool = source === 'cloud' ? cloudLists : lists;
+    if (dupPool.some(l => String(l.name || '').toLowerCase() === name.toLowerCase())){
+      toast('已存在同名名单', 'err');
+      return;
+    }
+    const confirmBtn = $('newListConfirmBtn');
+    creatingList = true;
+    confirmBtn.disabled = true;
+    try {
+      if (source === 'cloud'){
+        const r = await api('/cloud-api/lists', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ name })
+        });
+        if (!isCloudOk(r) || !r.data || !r.data.list){
+          toast(apiError(r, '创建云端名单失败（请确认已登录云端账号）'), 'err');
+          return;
+        }
+        const created = normalizeCloudList(r.data.list) || { id: r.data.list.id, name, count: 0, updated_at: null };
+        const idx = cloudLists.findIndex(l => String(l.id) === String(created.id));
+        if (idx >= 0) cloudLists[idx] = created; else cloudLists.push(created);
+        $('newListModal').classList.remove('show');
+        await flushSave();
+        currentId = null; currentSource = null; current = null;
+        renderListItems();
+        await selectList('cloud', created.id, true);
+        toast('已创建云端名单', 'ok');
+      } else {
+        const r = await api('/api/local-lists', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ name, names: [], genders: [] })
+        });
+        if (!r.ok || !r.data || !r.data.success){ toast(apiError(r, '创建失败'), 'err'); return; }
+        $('newListModal').classList.remove('show');
+        await flushSave();
+        currentId = null; currentSource = null; current = null;
+        await loadLists(false);
+        await selectList('local', r.data.list.id, true);
+        toast('已创建名单', 'ok');
+      }
+    } catch (e) {
+      toast((e && e.message) || '创建失败', 'err');
+    } finally {
+      creatingList = false;
+      confirmBtn.disabled = false;
+    }
   }
   $('newListConfirmBtn').addEventListener('click', createNewList);
   $('newListNameInput').addEventListener('keydown', (ev) => { if (ev.key === 'Enter'){ ev.preventDefault(); createNewList(); } });
@@ -725,8 +1061,18 @@ button{cursor:pointer}
     window.close();
   });
 
+  document.querySelectorAll('.filter-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      const f = btn.dataset.filter;
+      sourceFilter = (f === 'local' || f === 'cloud') ? f : 'all';
+      if (sourceFilter === 'cloud' && !cloudAvailable) sourceFilter = 'all';
+      renderListItems();
+    });
+  });
   $('selectAllLists').addEventListener('change', (ev) => {
-    if (ev.target.checked) batchSelected = new Set(lists.map(l => l.id));
+    const selectable = sourceFilter === 'cloud' ? [] : lists;
+    if (ev.target.checked) batchSelected = new Set(selectable.map(l => l.id));
     else batchSelected = new Set();
     renderListItems();
   });
@@ -735,15 +1081,18 @@ button{cursor:pointer}
   $('batchDeleteListsBtn').addEventListener('click', async () => {
     const ids = Array.from(batchSelected);
     if (!ids.length) return;
-    const ok = await showConfirm(`确定要删除选中的 ${ids.length} 份名单吗？此操作不可恢复。`, '批量删除名单');
+    const ok = await showConfirm(`确定要删除选中的 ${ids.length} 份本地名单吗？此操作不可恢复。`, '批量删除名单');
     if (!ok) return;
     const r = await api('/api/local-lists/batch-delete', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ ids })
     });
-    if (!r.ok || !r.data || !r.data.success){ toast((r.data && r.data.error) || '删除失败', 'err'); return; }
+    if (!r.ok || !r.data || !r.data.success){ toast(apiError(r, '删除失败'), 'err'); return; }
     batchSelected.clear();
-    if (ids.includes(currentId)){ currentId = null; current = null; }
-    dirty = false;
+    if (currentSource === 'local' && ids.includes(currentId)){
+      currentId = null; currentSource = null; current = null;
+      if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
+      dirty = false;
+    }
     await loadLists(false);
     toast('已删除选中的名单', 'ok');
   });
@@ -758,7 +1107,13 @@ button{cursor:pointer}
       return;
     }
     if (newName === current.name) return;
-    if (lists.some(l => l.id !== current.id && l.name.toLowerCase() === newName.toLowerCase())){
+    const isCloud = currentSource === 'cloud';
+    const pool = isCloud ? cloudLists : lists;
+    const duplicate = pool.some(l => {
+      if (isCloud) return String(l.id) !== String(current.id) && String(l.name || '').toLowerCase() === newName.toLowerCase();
+      return l.id !== current.id && String(l.name || '').toLowerCase() === newName.toLowerCase();
+    });
+    if (duplicate){
       $('listNameInput').value = current.name;
       toast('已存在同名名单', 'err');
       return;
@@ -772,6 +1127,7 @@ button{cursor:pointer}
 
   $('useListBtn').addEventListener('click', async () => {
     if (!current) return;
+    if (currentSource !== 'local'){ toast('仅本地名单可设为当前使用', 'err'); return; }
     if (!current.names.length){ toast('名单为空，无法使用', 'err'); return; }
     await flushSave();
     const r = await api(`/api/local-lists/${current.id}/use`, { method: 'POST' });
@@ -795,20 +1151,43 @@ button{cursor:pointer}
     }
     toast('已设为当前名单', 'ok');
   });
+  $('saveListBtn').addEventListener('click', async () => {
+    if (!current) return;
+    if (!dirty){ setSaveState('已保存'); toast('已保存', 'ok'); return; }
+    const ok = await flushSave();
+    if (ok) toast('已保存', 'ok');
+  });
   $('exportTxtBtn').addEventListener('click', () => exportSingle('txt'));
   $('exportXlsxBtn').addEventListener('click', () => exportSingle('xlsx'));
   $('deleteListBtn').addEventListener('click', async () => {
     if (!current) return;
     const name = current.name;
-    const ok = await showConfirm(`确定要删除名单「${name}」吗？此操作不可恢复。`, '删除名单');
+    const source = currentSource;
+    const id = current.id;
+    const ok = await showConfirm(`确定要删除${source === 'cloud' ? '云端' : ''}名单「${name}」吗？此操作不可恢复。`, '删除名单');
     if (!ok) return;
+    const wasDirty = dirty;
     if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
     dirty = false;
-    const r = await api(`/api/local-lists/${current.id}`, { method: 'DELETE' });
-    if (!r.ok || !r.data || !r.data.success){ toast((r.data && r.data.error) || '删除失败', 'err'); return; }
-    currentId = null; current = null;
+    let r;
+    if (source === 'cloud'){
+      r = await api(`/cloud-api/lists/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } else {
+      r = await api(`/api/local-lists/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    }
+    const success = source === 'cloud'
+      ? isCloudOk(r)
+      : (r.ok && r.data && r.data.success);
+    if (!success){
+      dirty = wasDirty;
+      if (wasDirty) scheduleSave();
+      else setSaveState('已保存');
+      toast(apiError(r, '删除失败'), 'err');
+      return;
+    }
+    currentId = null; currentSource = null; current = null;
     await loadLists(false);
-    toast('已删除名单', 'ok');
+    toast(source === 'cloud' ? '已删除云端名单' : '已删除名单', 'ok');
   });
 
   $('addNameBtn').addEventListener('click', () => {

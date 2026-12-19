@@ -15,20 +15,79 @@ import socket
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory
 
 from easyclass_sdk import cloud, log as log_mod, paths
 from easyclass_sdk.ws_hub import WsHub
-from easycore_local import local_lists, localdata
+from easycore_local import console_bridge, local_lists, localdata
 
 log = logging.getLogger("easycore_local")
-APP_VERSION = "1.0.0"
+APP_VERSION = "0.0.1"
 CLOUD_CONNECT_TIMEOUT = 5.0
 CLOUD_TIMEOUT = 15.0
+
+
+def _probe_cloud_login_base(base: str, timeout: float = 2.5) -> bool:
+    """探测云端主站登录页是否可达（超时/异常返回 False，用于登录入口切备用站）。"""
+    try:
+        url = str(base or "").rstrip("/") + "/login"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "EasyClassDesktop/1.0",
+                "Accept": "text/html,application/xhtml+xml",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                resp.read(64)
+            except Exception:
+                pass
+            return 200 <= int(resp.status) < 500
+    except urllib.error.HTTPError as exc:
+        return 200 <= int(exc.code) < 500
+    except Exception:
+        return False
+
+
+def _normalize_handoff_query(query: str) -> str:
+    """控制台打开工具时传出的查询参数：把合成本地 ID 还原为本地 ID 并附带 source。"""
+    text = str(query or "").strip().lstrip("?")
+    if not text:
+        return ""
+    id_params = {"task_id", "score_id", "cloud_seats_id", "chart_id", "table_id"}
+    pairs = parse_qsl(text, keep_blank_values=True)
+    out = []
+    source = None
+    has_id = False
+    explicit_source = False
+    for key, value in pairs:
+        if key == "source":
+            explicit_source = True
+            source = str(value or "").lower()
+            out.append((key, value))
+            continue
+        if key in id_params and str(value).isdigit():
+            has_id = True
+            num = int(value)
+            if num >= console_bridge.LOCAL_ID_OFFSET:
+                num -= console_bridge.LOCAL_ID_OFFSET
+                source = "local"
+            elif source != "local":
+                source = source or "cloud"
+            out.append((key, str(num)))
+        else:
+            out.append((key, value))
+    if has_id and not explicit_source:
+        out.append(("source", source or "cloud"))
+    return urlencode(out)
 
 GUEST_USER = {
     "user_id": 0,
@@ -536,20 +595,29 @@ class LocalCoreState:
             return "/"
         return text
 
-    def cloud_login_url(self, next_path: str = None) -> str:
+    def cloud_login_url(self, next_path: str = None, login_method: str = None) -> str:
         state = secrets.token_urlsafe(24)
         self.set_setting("cloud_login_state", state)
         self.set_setting("cloud_login_state_at", str(time.time()))
-        if next_path:
-            self.set_setting("cloud_login_next", self._safe_next_path(next_path))
-        else:
-            self.delete_setting("cloud_login_next")
+        # 默认登录完成后回到账号中心（/account.html）；控制台登录会显式传入 next
+        self.set_setting("cloud_login_next", self._safe_next_path(next_path) if next_path else "/account.html")
         self.invalidate_user_cache()
         callback = f"http://127.0.0.1:{self.port}/api/cloud/auth/callback"
+        # 云端 /desktop-login 默认走 SSO；子用户与设备授权由本地账户页 + 本地后端代理完成。
         query = urlencode({"redirect": callback, "state": state})
-        # 登录入口使用当前可用地址（主/备均可），避免主地址不可用时卡在登录页；
+        # 登录入口优先使用主站；主站探测超时/不可达时自动切换备用站。
         # SSO 授权 URL 的 redirect_uri 与登录成功回调的域名改写由 Webview 导航拦截处理。
-        login_base = cloud.active_base() or cloud.primary_base() or self._cloud_base()
+        ordered_bases = cloud.ordered_bases()
+        login_base = ordered_bases[0] if ordered_bases else (cloud.active_base() or cloud.primary_base() or self._cloud_base())
+        if len(ordered_bases) > 1 and login_base.rstrip("/") == ordered_bases[0].rstrip("/"):
+            if not _probe_cloud_login_base(login_base, timeout=2.5):
+                backup_base = ordered_bases[1]
+                log.warning("云端主站登录页探测超时/不可达，切换备用站：%s -> %s", login_base, backup_base)
+                try:
+                    cloud.mark_failure(ordered_bases[0])
+                except Exception:
+                    pass
+                login_base = backup_base
         self.set_setting("cloud_login_base", login_base)
         try:
             paths.write_json_atomic(
@@ -572,13 +640,32 @@ class LocalCoreState:
         if not code:
             raise ValueError("缺少云端授权码")
         login_base = self.get_setting("cloud_login_base") or cloud.primary_base()
-        status, data = self._cloud_request(
-            "POST", "/api/desktop-auth/exchange", payload={"code": code}, timeout=CLOUD_TIMEOUT,
-            with_session=False, prefer_base=login_base,
-        )
+        # SSO 回调可能被改写到备用 CF 域名处理，授权码可能签发在备用站进程中：
+        # 兑换时依次尝试登录入口所在站与其它云端站，直到某个站成功消费该一次性授权码。
+        bases_to_try = []
+        for cand in [login_base, *paths.cloud_bases(), cloud.active_base(), cloud.primary_base()]:
+            cand = str(cand or "").rstrip("/")
+            if cand and cand not in bases_to_try:
+                bases_to_try.append(cand)
+        status, data = 0, None
+        last_message = "云端授权失败"
+        for base in bases_to_try:
+            try:
+                status, data = self._cloud_request(
+                    "POST", "/api/desktop-auth/exchange", payload={"code": code}, timeout=CLOUD_TIMEOUT,
+                    with_session=False, prefer_base=base,
+                )
+            except Exception as exc:  # noqa: BLE001
+                last_message = str(exc) or last_message
+                continue
+            if status == 200 and isinstance(data, dict) and data.get("success"):
+                break
+            message = data.get("error") if isinstance(data, dict) else None
+            if message:
+                last_message = message
+            # 码不存在/失效等业务错误时继续尝试备用站（可能由备用站签发）
         if status != 200 or not isinstance(data, dict) or not data.get("success"):
-            message = data.get("error") if isinstance(data, dict) else "云端授权失败"
-            raise ValueError(message or "云端授权失败")
+            raise ValueError(last_message or "云端授权失败")
         session_id = str(data.get("session_id") or "")
         cookie_name = str(data.get("cookie_name") or "easycore_session")
         user = data.get("user") if isinstance(data.get("user"), dict) else None
@@ -598,6 +685,88 @@ class LocalCoreState:
         log.info("云端账号登录成功：%s (%s)", user.get("username"), user.get("user_id"))
         self._notify_link_session_changed()
         return user
+
+    def _adopt_cloud_session(self, fallback_user=None):
+        """云端已通过 Set-Cookie 下发新会话后，同步本地缓存的云端用户信息。"""
+        self._prefer_http_next = True
+        user = self.get_user(force=True, use_link=False)
+        if (not isinstance(user, dict) or user.get("is_guest")) and isinstance(fallback_user, dict):
+            raw = dict(fallback_user)
+            uid = raw.get("user_id", raw.get("id", 0))
+            name = raw.get("name") or raw.get("display_name") or raw.get("username") or "用户"
+            user = {
+                "user_id": uid,
+                "id": uid,
+                "name": name,
+                "username": raw.get("username") or "",
+                "email": raw.get("email"),
+                "avatar_url": None,
+                "is_guest": False,
+                "is_sub": bool(raw.get("is_sub", False)),
+            }
+            self._save_user(user)
+        self._notify_link_session_changed()
+        return user
+
+    def cloud_login_subuser(self, username, password):
+        """子用户登录：本地后端代调云端 /api/sub-auth/login 并捕获云端会话 Cookie。"""
+        username = str(username or "").strip()
+        password = str(password or "")
+        if not username or not password:
+            raise ValueError("请输入用户名和密码")
+        status, data = self._cloud_request(
+            "POST", "/api/sub-auth/login",
+            payload={"username": username, "password": password},
+            timeout=CLOUD_TIMEOUT, with_session=False,
+        )
+        if status != 200 or not isinstance(data, dict) or not data.get("success"):
+            message = data.get("error") if isinstance(data, dict) else None
+            raise ValueError(message or "用户名或密码错误")
+        fallback = data.get("user") if isinstance(data.get("user"), dict) else None
+        if fallback is not None:
+            fallback = dict(fallback)
+            fallback["is_sub"] = True
+        user = self._adopt_cloud_session(fallback)
+        log.info("云端子用户登录成功：%s", user.get("username"))
+        return user
+
+    def cloud_device_code(self):
+        """设备授权登录第一步：代云端申请 6 位验证码。"""
+        status, data = self._cloud_request(
+            "POST", "/api/device-auth/code", payload={},
+            timeout=CLOUD_TIMEOUT, with_session=False,
+        )
+        if status != 200 or not isinstance(data, dict) or not data.get("code") or not data.get("poll_token"):
+            message = data.get("error") if isinstance(data, dict) else None
+            raise ValueError(message or "获取验证码失败")
+        return {
+            "code": str(data.get("code")),
+            "poll_token": str(data.get("poll_token")),
+            "expires_in": int(data.get("expires_in", 300) or 300),
+        }
+
+    def cloud_device_poll(self, code, token):
+        """设备授权登录轮询：已授权时捕获云端会话 Cookie 并同步用户信息。"""
+        code = str(code or "").strip()
+        token = str(token or "").strip()
+        if not code or not token:
+            return {"status": "invalid"}
+        status, data = self._cloud_request(
+            "POST", "/api/device-auth/poll",
+            payload={"code": code, "token": token},
+            timeout=CLOUD_TIMEOUT, with_session=False,
+        )
+        if not isinstance(data, dict):
+            return {"status": "invalid"}
+        state_value = str(data.get("status") or "")
+        if state_value == "pending":
+            return {"status": "pending", "expires_in": int(data.get("expires_in", 0) or 0)}
+        if state_value != "approved":
+            return {"status": "invalid"}
+        fallback = data.get("user") if isinstance(data.get("user"), dict) else None
+        user = self._adopt_cloud_session(fallback)
+        log.info("云端设备授权登录成功：%s", user.get("username"))
+        return {"status": "approved", "user": user}
 
     def cloud_logout(self):
         try:
@@ -765,9 +934,15 @@ def create_app(state: LocalCoreState) -> Flask:
 
     @app.route("/")
     def index():
+        # 桌面端本地 EasyCore 首页直接就是管理控制台
+        return redirect("/console")
+
+    @app.route("/account.html")
+    @app.route("/account")
+    def account_page():
         from flask import send_from_directory
 
-        return send_from_directory(web_dir, "index.html")
+        return send_from_directory(web_dir, "account.html")
 
     @app.route("/local-lists")
     def local_lists_page():
@@ -874,7 +1049,32 @@ def create_app(state: LocalCoreState) -> Flask:
             next_path = request.args.get("next") or ""
             return redirect(state.cloud_login_url(next_path))
         except Exception as exc:  # noqa: BLE001
-            return redirect("/?error=" + quote(f"无法发起云端登录：{exc}"))
+            return redirect("/account.html?error=" + quote(f"无法发起云端登录：{exc}"))
+
+    @app.route("/api/cloud/login/subuser", methods=["POST"])
+    def cloud_login_subuser():
+        payload = request.get_json(silent=True) or {}
+        try:
+            user = state.cloud_login_subuser(payload.get("username"), payload.get("password"))
+            return jsonify({"success": True, "user": user})
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": str(exc)}), 400
+
+    @app.route("/api/cloud/login/device/code", methods=["POST"])
+    def cloud_login_device_code():
+        try:
+            return jsonify({"success": True, **state.cloud_device_code()})
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "error": str(exc)}), 400
+
+    @app.route("/api/cloud/login/device/poll", methods=["POST"])
+    def cloud_login_device_poll():
+        payload = request.get_json(silent=True) or {}
+        try:
+            result = state.cloud_device_poll(payload.get("code"), payload.get("token"))
+            return jsonify({"success": True, **result})
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"success": False, "status": "invalid", "error": str(exc)}), 400
 
     @app.route("/api/cloud/auth/callback")
     def cloud_auth_callback():
@@ -882,7 +1082,7 @@ def create_app(state: LocalCoreState) -> Flask:
         state_value = request.args.get("state") or ""
         try:
             state.complete_cloud_login(code, state_value)
-            next_path = state._safe_next_path(state.get_setting("cloud_login_next") or "/")
+            next_path = state._safe_next_path(state.get_setting("cloud_login_next") or "/account.html")
             state.delete_setting("cloud_login_next")
             sep = "&" if "?" in next_path else "?"
             target = next_path + (sep + "login=success" if next_path != "/" else "?login=success")
@@ -1420,8 +1620,10 @@ def create_app(state: LocalCoreState) -> Flask:
 
     @app.route("/easycore/login")
     def desktop_console_login():
+        # 控制台点击登录先打开本地账号中心页（account.html，原 index.html），
+        # 由账号中心页发起云端登录并在成功后携带 next 回到控制台。
         try:
-            return redirect("/api/cloud/login?next=" + quote(_console_next_from_request(), safe=""))
+            return redirect("/account.html?next=" + quote(_console_next_from_request(), safe=""))
         except Exception as exc:  # noqa: BLE001
             return redirect("/console?error=" + quote(f"无法发起云端登录：{exc}"))
 
@@ -1468,6 +1670,39 @@ def create_app(state: LocalCoreState) -> Flask:
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
     )
     def desktop_console_api_proxy(subpath):
+        path = "/api/" + str(subpath or "").lstrip("/")
+        if ".." in path or "://" in path or path.startswith("/api/cloud/") or path.startswith("/api/desktop"):
+            return jsonify({"success": False, "error": "path not allowed"}), 403
+        method = request.method.upper()
+        body = request.get_data(cache=False) or b""
+        headers = {}
+        ct = request.headers.get("Content-Type")
+        if ct:
+            headers["Content-Type"] = ct
+        data_source = request.headers.get("X-EC-Data-Source")
+        if data_source:
+            headers["X-EC-Data-Source"] = data_source
+        query = request.query_string.decode("utf-8", "replace")
+        try:
+            status, out_headers, raw = console_bridge.handle(
+                state, method, str(subpath or ""), query, headers, body
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("管理控制台代理失败 %s %s: %s", method, path, exc)
+            return jsonify({"success": False, "error": f"管理控制台请求失败: {exc}"}), 502
+        resp = Response(raw, status=int(status or 502))
+        resp.headers["Content-Type"] = (out_headers or {}).get("Content-Type") or "application/json; charset=utf-8"
+        if (out_headers or {}).get("Location"):
+            resp.headers["Location"] = out_headers["Location"]
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    # ---------- 供本地 EasyCore 页面（名单管理模态等）显式访问云端 API（不合并本地数据） ----------
+    @app.route(
+        "/cloud-api/<path:subpath>",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+    )
+    def local_page_cloud_proxy(subpath):
         path = "/api/" + str(subpath or "").lstrip("/")
         if ".." in path or "://" in path or path.startswith("/api/cloud/") or path.startswith("/api/desktop"):
             return jsonify({"success": False, "error": "path not allowed"}), 403
@@ -1588,6 +1823,7 @@ h1{{font-size:18px;margin:0 0 10px}} p{{font-size:13px;color:#94a3b8;line-height
         query = str(body.get("query") or "")
         if ".." in query or len(query) > 2000:
             query = ""
+        query = _normalize_handoff_query(query)
         state.set_setting(
             f"app_pending_open_{app_id}",
             json.dumps({"query": query, "ts": time.time()}, ensure_ascii=False),

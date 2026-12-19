@@ -396,7 +396,7 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
                 if path == "/login":
                     try:
                         easycore.ensure()
-                        target = f"http://127.0.0.1:{int((paths.read_runtime('easycore') or {})['port'])}/"
+                        target = f"http://127.0.0.1:{int((paths.read_runtime('easycore') or {})['port'])}/account.html"
                     except Exception:
                         target = "http://127.0.0.1/"
                     return self._send(302, b"", "text/plain; charset=utf-8", {"Location": target})

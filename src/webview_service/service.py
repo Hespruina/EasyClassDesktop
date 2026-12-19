@@ -71,8 +71,10 @@ def _login_started_on_backup(backup) -> bool:
 def rewrite_cloud_login_navigation(url: str):
     """登录流程导航地址改写：
     1. SSO 授权 URL 内的 redirect_uri 强制指向主地址（SSO 只认主域名）；
-    2. 若本次登录入口走备用地址，SSO 登录成功后回跳主地址 /callback 时改写为备用 CF 域名，
-       绕过可能不可用、超时的主地址。
+    2. SSO 登录成功后浏览器回跳主地址 /easycore/callback?... 时，拦截并把域名
+       easyclass.zhrhello.top 改写为备用 CF 域名 easyclass-cf.zhrhello.top
+       （保留路径与全部查询参数 code/state/session_state/iss 等），
+       避免部分环境主站超时/无法访问导致登录卡住。
     """
     if not url:
         return url
@@ -114,15 +116,14 @@ def rewrite_cloud_login_navigation(url: str):
             query = urlencode(new_params)
             return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
 
-    # 2) 登录入口走备用地址时，SSO 登录成功后回跳主地址 callback 改写为备用地址
-    if backup and backup.netloc and parsed.hostname:
-        primary_prefix = primary.path.rstrip("/")
+    # 2) SSO 登录成功后回跳主地址 /easycore/callback?... 时，一律拦截并改写为备用 CF 域名，
+    #    保留完整路径与查询参数（state、session_state、iss、code…）。
+    #    这样部分环境无法访问/主站超时时仍可在 easyclass-cf 完成登录。
+    if backup and backup.netloc and backup.netloc.lower() != primary.netloc.lower() and parsed.hostname:
+        primary_prefix = primary.path.rstrip("/")  # 形如 /easycore
         callback_path = f"{primary_prefix}/callback"
-        if (
-            parsed.netloc.lower() == primary.netloc.lower()
-            and parsed.path.rstrip("/") == callback_path
-            and _login_started_on_backup(backup)
-        ):
+        current_path = (parsed.path or "").rstrip("/") or "/"
+        if parsed.netloc.lower() == primary.netloc.lower() and current_path == callback_path:
             backup_prefix = backup.path.rstrip("/")
             rest = parsed.path[len(primary_prefix):] if primary_prefix and parsed.path.startswith(primary_prefix) else parsed.path
             new_path = backup_prefix + rest
@@ -168,8 +169,8 @@ def _is_local_final_url(url: str) -> bool:
     host = (parsed.hostname or "").lower()
     if host not in ("127.0.0.1", "localhost"):
         return False
-    path = parsed.path or "/"
-    return path in ("/", "/index.html")
+    path = (parsed.path or "/").rstrip("/") or "/"
+    return path in ("/", "/index.html", "/account", "/account.html", "/console")
 
 
 def install_cloud_login_navigation_rewrite(service=None):
@@ -791,7 +792,7 @@ class WebviewService:
                 pass
             return
         info = easycore.ensure()
-        url = f"http://127.0.0.1:{int(info['port'])}/"
+        url = f"http://127.0.0.1:{int(info['port'])}/account.html"
         self.create_window(
             parent_tool,
             {

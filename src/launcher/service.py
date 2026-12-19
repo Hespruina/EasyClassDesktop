@@ -22,7 +22,7 @@ from easyclass_sdk.ws_hub import WsHub
 log = logging.getLogger("launcher")
 
 LAUNCHER_TOOL_ID = "EasyClassLauncher"
-LAUNCHER_VERSION = "1.0.0"
+LAUNCHER_VERSION = "0.0.1"
 
 
 def _scan_installed():

@@ -1,6 +1,6 @@
 ; EasyClass课易 安装脚本（Inno Setup 7）
 #define MyAppName "EasyClass课易"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "0.0.1"
 #define MyAppPublisher "EasyClass"
 #define MyAppExeName "EasyClassLauncher\EasyClassLauncher.exe"
 #define MyAppId "{{8E4B6F2A-5C3D-4A1E-9F60-7B2C1D9E4A55}"
