@@ -113,6 +113,8 @@ ADAPTER_JS_TEMPLATE = """
         var code = codeEl ? (codeEl.textContent || '').trim() : '';
         if (code || window.__EASYCLASS_WS_OPEN__) return;
         overlay.classList.add('hidden');
+        var qr = document.querySelector('.erweimacontaner');
+        if (qr) qr.classList.add('hidden');
         var status = document.getElementById('statusText');
         if (status) {
           status.textContent = '离线模式 · 本地可用';
@@ -231,6 +233,19 @@ class RandamerServer(ThreadingHTTPServer):
         adapter = adapter.replace("__WS_BASE__", json.dumps(self.cloud_ws_base))
         adapter = adapter.replace("__CLOUD_ORIGIN__", json.dumps(self.cloud_origin))
         self.adapter_js = adapter.encode("utf-8")
+        env_values = {
+            "__EASYCLASS_DESKTOP__": True,
+            "__EASYCLASS_APP__": True,
+            "__EASYCLASS_CLOUD_WS_BASES__": self.cloud_ws_bases,
+            "__EASYCLASS_CLOUD_ORIGINS__": self.cloud_origins,
+            "__EASYCLASS_CLOUD_WS_BASE__": self.cloud_ws_base,
+            "__EASYCLASS_CLOUD_ORIGIN__": self.cloud_origin,
+        }
+        env_script = "<script>" + "".join(
+            f"window.{key}={json.dumps(value, ensure_ascii=False)};"
+            for key, value in env_values.items()
+        ) + "</script>"
+        self.env_script = env_script
 
 
 class RandamerRequestHandler(BaseHTTPRequestHandler):
@@ -265,6 +280,13 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
     # ---------- HTML / 脚本改写 ----------
     def _html_bytes(self, path: Path) -> bytes:
         html = path.read_text(encoding="utf-8")
+        srv = self.server
+        # 桌面环境标记必须在页面脚本执行前注入，H5 据此切换为 EasyClassDesktop 模式
+        if "window.__EASYCLASS_DESKTOP__" not in html:
+            if "<head>" in html:
+                html = html.replace("<head>", "<head>\n" + srv.env_script, 1)
+            else:
+                html = srv.env_script + "\n" + html
         inject = '<script src="/__easyclass/adapter.js"></script>'
         if inject not in html:
             if "</body>" in html:
@@ -272,7 +294,6 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
             else:
                 html += inject
         # 扫码遥控页面仍指向云端（电话端从云端访问），云端不可达时不影响本地点名
-        srv = self.server
         html = html.replace(
             "https://easyclass.zhrhello.top/randamer/phone/index.html",
             f"{srv.cloud_origin}/randamer/phone/index.html",
@@ -370,6 +391,8 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
                     return self._send_json(200, {"success": True, "user": self._local_user()})
                 if path == "/api/user":
                     return self._send_json(200, self._local_user())
+                if path == "/api/local-lists" or path.startswith("/api/local-lists/"):
+                    return self._local_easycore_proxy("GET" if method == "GET" else "HEAD", path, query, b"")
                 if path == "/api/randamer/ws":
                     # 本地不提供 WebSocket 服务；前端适配脚本已让 WS 直连云端 EasyCore
                     return self._send_json(404, {"success": False, "error": "WebSocket 直连云端，本地不提供"})
@@ -381,6 +404,8 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/logout":
                     self._local_logout()
                     return self._send_json(200, {"success": True})
+                if path == "/api/local-lists" or path.startswith("/api/local-lists/"):
+                    return self._local_easycore_proxy(method, path, query, body)
                 if path == "/api/randamer/ws":
                     return self._send_json(404, {"success": False, "error": "WebSocket 直连云端，本地不提供"})
                 if path.startswith("/api/"):
@@ -400,6 +425,44 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
         )
         extra = {"Location": location} if location else None
         self._send(status, data, content_type, extra)
+
+    def _local_easycore_proxy(self, method: str, path: str, query: str, body: bytes):
+        """本地名单等数据存放在本地 EasyCore，直接转发给本机 EasyCore 处理。"""
+        try:
+            info = easycore.ensure()
+            port = int(info["port"])
+        except Exception as exc:  # noqa: BLE001
+            return self._send_json(503, {"success": False, "error": f"本地 EasyCore 不可用: {exc}"})
+        url = f"http://127.0.0.1:{port}{path}"
+        if query:
+            url += "?" + query
+        headers = {"Accept": "application/json"}
+        content_type = self.headers.get("Content-Type")
+        if content_type:
+            headers["Content-Type"] = content_type
+        data = body if method not in ("GET", "HEAD") else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                resp_body = resp.read()
+                status = resp.status
+                resp_type = resp.headers.get("Content-Type") or "application/json; charset=utf-8"
+                location = resp.headers.get("Location")
+                disposition = resp.headers.get("Content-Disposition")
+        except urllib.error.HTTPError as exc:
+            resp_body = exc.read()
+            status = exc.code
+            resp_type = exc.headers.get("Content-Type") or "application/json; charset=utf-8"
+            location = exc.headers.get("Location")
+            disposition = exc.headers.get("Content-Disposition")
+        except Exception as exc:  # noqa: BLE001
+            return self._send_json(502, {"success": False, "error": f"本地 EasyCore 请求失败: {exc}"})
+        extra = {}
+        if location:
+            extra["Location"] = location
+        if disposition:
+            extra["Content-Disposition"] = disposition
+        self._send(status, resp_body, resp_type, extra or None)
 
     def _static(self, path: str):
         srv = self.server

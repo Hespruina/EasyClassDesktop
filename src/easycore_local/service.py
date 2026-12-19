@@ -9,6 +9,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -21,6 +22,8 @@ from urllib.parse import quote, urlencode, urlsplit
 from flask import Flask, g, jsonify, redirect, request
 
 from easyclass_sdk import cloud, log as log_mod, paths
+from easyclass_sdk.ws_hub import WsHub
+from easycore_local import local_lists
 
 log = logging.getLogger("easycore_local")
 APP_VERSION = "1.0.0"
@@ -166,6 +169,8 @@ class LocalCoreState:
         self._cloud_connected = None
         self._prefer_http_next = False
         self._tools_count = 0
+        self.ws_hub = WsHub()
+        self._last_user_published = None
         self.stall_tracker = RequestStallTracker()
         self._init_db()
         # 启动时预载内存缓存，供轻量 /health 直接读取（不访问数据库锁）
@@ -175,6 +180,7 @@ class LocalCoreState:
                 user = json.loads(cached)
                 if isinstance(user, dict):
                     self._user_cache = (time.time(), user)
+                    self._last_user_published = self._user_key(user)
         except Exception:
             pass
         try:
@@ -211,6 +217,7 @@ class LocalCoreState:
                 );
                 """
             )
+            local_lists.init_tables(conn)
             conn.commit()
 
     # ---------- settings ----------
@@ -382,21 +389,83 @@ class LocalCoreState:
                 pass
         return dict(GUEST_USER)
 
+    @staticmethod
+    def _user_key(user) -> str:
+        try:
+            return json.dumps(user, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            return str(user)
+
+    def _publish_user(self, user):
+        key = self._user_key(user)
+        with self._lock:
+            changed = key != self._last_user_published
+            self._last_user_published = key
+        if changed:
+            self.ws_hub.broadcast("user", {"user": user})
+            self.ws_hub.broadcast("status", self.health_payload())
+
+    def _set_cloud_connected(self, value):
+        changed = self._cloud_connected != value
+        self._cloud_connected = value
+        if changed and self.ws_hub.has_clients():
+            self.ws_hub.broadcast("status", self.health_payload())
+
+    def cached_user(self):
+        with self._lock:
+            cached = self._user_cache[1] if isinstance(self._user_cache, tuple) else None
+        if isinstance(cached, dict):
+            return cached
+        try:
+            raw = self.get_setting("cloud_user_json")
+            if raw:
+                user = json.loads(raw)
+                if isinstance(user, dict):
+                    return user
+        except Exception:
+            pass
+        return dict(GUEST_USER)
+
+    def health_payload(self):
+        link = self.cloud_link
+        cached = self._user_cache[1] if isinstance(self._user_cache, tuple) else None
+        user = cached if isinstance(cached, dict) else GUEST_USER
+        return {
+            "status": "ok",
+            "ok": True,
+            "service": "easycore-local",
+            "version": APP_VERSION,
+            "port": self.port,
+            "pid": os.getpid(),
+            "tools": int(self._tools_count or 0),
+            "cloud_base": self._cloud_base_fast(),
+            "logged_in": not bool(user.get("is_guest", True)),
+            "cloud_connected": self._cloud_connected,
+            "cloud_link_connected": bool(link and link.connected),
+            "cloud_link_heartbeats": int(link.heartbeats) if link else 0,
+            "cloud_link_requests_via_ws": int(link.requests_via_ws) if link else 0,
+            "cloud_link_http_fallbacks": int(link.http_fallbacks) if link else 0,
+        }
+
     def _save_user(self, user: dict):
         self.set_setting("cloud_user_json", json.dumps(user, ensure_ascii=False))
         with self._lock:
             self._user_cache = (time.time(), user)
+        self._publish_user(user)
 
     def apply_link_user(self, user):
         """由云端长连接心跳/欢迎帧同步当前用户；None 表示云端会话已失效。"""
-        with self._lock:
-            if isinstance(user, dict):
+        if isinstance(user, dict):
+            with self._lock:
                 self.set_setting("cloud_user_json", json.dumps(user, ensure_ascii=False))
                 self._user_cache = (time.time(), user)
-            elif user is None:
-                self.delete_setting("cloud_session_id")
-                self.delete_setting("cloud_user_json")
+            self._publish_user(user)
+        elif user is None:
+            self.delete_setting("cloud_session_id")
+            self.delete_setting("cloud_user_json")
+            with self._lock:
                 self._user_cache = (0.0, None)
+            self._publish_user(dict(GUEST_USER))
 
     def get_user(self, force: bool = False, use_link: bool = True):
         """返回云端当前用户（未登录云端时自动获得云端游客会话）。"""
@@ -429,7 +498,7 @@ class LocalCoreState:
         try:
             status, data = self._cloud_request("GET", "/api/user/info", timeout=CLOUD_TIMEOUT, hedge=True)
             self._last_cloud_error = None
-            self._cloud_connected = True
+            self._set_cloud_connected(True)
             if status == 200 and isinstance(data, dict) and isinstance(data.get("user"), dict):
                 user = data["user"]
                 self._save_user(user)
@@ -437,11 +506,12 @@ class LocalCoreState:
             self._last_cloud_error = f"云端返回异常状态: {status}"
         except Exception as exc:  # noqa: BLE001
             self._last_cloud_error = str(exc)
-            self._cloud_connected = False
+            self._set_cloud_connected(False)
             log.warning("读取云端用户信息失败: %s", exc)
         user = self._fallback_user()
         with self._lock:
             self._user_cache = (time.time(), user)
+        self._publish_user(user)
         return user
 
     def invalidate_user_cache(self):
@@ -524,6 +594,7 @@ class LocalCoreState:
         self.invalidate_user_cache()
         self._prefer_http_next = True
         self._notify_link_session_changed()
+        self._publish_user(dict(GUEST_USER))
         return True
 
     def get_cloud_session(self):
@@ -678,6 +749,12 @@ def create_app(state: LocalCoreState) -> Flask:
 
         return send_from_directory(web_dir, "index.html")
 
+    @app.route("/local-lists")
+    def local_lists_page():
+        from flask import send_from_directory
+
+        return send_from_directory(web_dir, "local_lists.html")
+
     @app.route("/favicon.ico")
     def favicon():
         from flask import send_from_directory
@@ -685,32 +762,49 @@ def create_app(state: LocalCoreState) -> Flask:
         for name in ("favicon.ico", "logo.ico"):
             if (Path(web_dir) / name).exists():
                 return send_from_directory(web_dir, name)
+        icon = paths.resources_dir() / "logo.ico"
+        if icon.is_file():
+            return send_from_directory(str(icon.parent), icon.name)
+        return ("", 404)
+
+    @app.route("/logo.png")
+    def logo_png():
+        from flask import send_from_directory
+
+        logo = paths.resources_dir() / "logo.png"
+        if logo.is_file():
+            return send_from_directory(str(logo.parent), logo.name)
+        if (Path(web_dir) / "logo.png").is_file():
+            return send_from_directory(web_dir, "logo.png")
         return ("", 404)
 
     @app.route("/health")
     def health():
         # 健康探测必须极轻量：只读内存缓存/普通属性，不获取 state._lock、不访问数据库、不碰云端切换锁
-        link = state.cloud_link
-        cached_user = state._user_cache[1] if isinstance(state._user_cache, tuple) else None
-        user = cached_user if isinstance(cached_user, dict) else GUEST_USER
-        return jsonify(
-            {
-                "status": "ok",
-                "ok": True,
-                "service": "easycore-local",
-                "version": APP_VERSION,
-                "port": state.port,
-                "pid": os.getpid(),
-                "tools": int(state._tools_count or 0),
-                "cloud_base": state._cloud_base_fast(),
-                "logged_in": not bool(user.get("is_guest", True)),
-                "cloud_connected": state._cloud_connected,
-                "cloud_link_connected": bool(link and link.connected),
-                "cloud_link_heartbeats": int(link.heartbeats) if link else 0,
-                "cloud_link_requests_via_ws": int(link.requests_via_ws) if link else 0,
-                "cloud_link_http_fallbacks": int(link.http_fallbacks) if link else 0,
-            }
-        )
+        return jsonify(state.health_payload())
+
+    from flask_sock import Sock
+
+    sock = Sock(app)
+
+    @sock.route("/ws")
+    def ws_events(ws):
+        initial = [
+            ("user", {"user": state.cached_user()}),
+            ("status", state.health_payload()),
+        ]
+        state.ws_hub.add(ws, initial)
+        try:
+            while True:
+                msg = ws.receive(timeout=30)
+                if msg is None:
+                    continue
+                if msg == "ping":
+                    state.ws_hub.send_to(ws, "pong", {"ts": time.time()})
+        except Exception:
+            pass
+        finally:
+            state.ws_hub.remove(ws)
 
     @app.route("/api/user/info")
     def user_info():
@@ -840,6 +934,178 @@ def create_app(state: LocalCoreState) -> Flask:
     @app.route("/api/tools", methods=["GET"])
     def tools_list():
         return jsonify({"success": True, "tools": state.list_tools()})
+
+    # ---------- 本地名单 ----------
+    ACTIVE_LOCAL_LIST_KEY = "active_local_list_id"
+
+    def _active_list_id():
+        raw = state.get_setting(ACTIVE_LOCAL_LIST_KEY)
+        try:
+            return int(raw) if raw else None
+        except Exception:
+            return None
+
+    def _set_active_list_id(list_id):
+        if list_id is None:
+            state.delete_setting(ACTIVE_LOCAL_LIST_KEY)
+        else:
+            state.set_setting(ACTIVE_LOCAL_LIST_KEY, str(int(list_id)))
+
+    @app.route("/api/local-lists", methods=["GET"])
+    def local_lists_index():
+        active_id = _active_list_id()
+        with state._lock, state._connect() as conn:
+            items = local_lists.list_lists(conn, active_id)
+        return jsonify({"success": True, "lists": items, "active_id": active_id})
+
+    @app.route("/api/local-lists", methods=["POST"])
+    def local_lists_create():
+        body = request.get_json(silent=True) or {}
+        active_id = _active_list_id()
+        try:
+            with state._lock, state._connect() as conn:
+                detail = local_lists.create_list(
+                    conn,
+                    body.get("name"),
+                    names=body.get("names"),
+                    genders=body.get("genders"),
+                    active_id=active_id,
+                )
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        return jsonify({"success": True, "list": detail})
+
+    @app.route("/api/local-lists/active", methods=["GET"])
+    def local_lists_active():
+        active_id = _active_list_id()
+        detail = None
+        if active_id is not None:
+            with state._lock, state._connect() as conn:
+                detail = local_lists.get_list(conn, active_id, active_id)
+        return jsonify({"success": True, "list": detail})
+
+    @app.route("/api/local-lists/batch-delete", methods=["POST"])
+    def local_lists_batch_delete():
+        body = request.get_json(silent=True) or {}
+        raw_ids = body.get("ids") or []
+        ids = []
+        for raw in raw_ids:
+            try:
+                ids.append(int(raw))
+            except Exception:
+                continue
+        active_id = _active_list_id()
+        with state._lock, state._connect() as conn:
+            removed = local_lists.delete_lists(conn, ids)
+        if active_id is not None and active_id in ids:
+            _set_active_list_id(None)
+        return jsonify({"success": True, "removed": removed})
+
+    @app.route("/api/local-lists/export", methods=["GET"])
+    def local_lists_export_batch():
+        fmt = str(request.args.get("format") or "txt").lower()
+        raw_ids = str(request.args.get("ids") or "")
+        ids = []
+        for part in raw_ids.split(","):
+            part = part.strip()
+            if part.isdigit():
+                ids.append(int(part))
+        if not ids:
+            return jsonify({"success": False, "error": "请选择要导出的名单"}), 400
+        active_id = _active_list_id()
+        lists = []
+        with state._lock, state._connect() as conn:
+            for list_id in ids:
+                detail = local_lists.get_list(conn, list_id, active_id)
+                if detail:
+                    lists.append(detail)
+        if not lists:
+            return jsonify({"success": False, "error": "名单不存在"}), 404
+        from flask import Response
+
+        if fmt in ("xlsx", "excel"):
+            data = local_lists.export_xlsx(lists)
+            filename = f"本地名单-{len(lists)}份.xlsx" if len(lists) > 1 else f"{lists[0]['name']}.xlsx"
+            mimetype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        else:
+            data = local_lists.export_txt(lists).encode("utf-8-sig")
+            filename = f"本地名单-{len(lists)}份.txt" if len(lists) > 1 else f"{lists[0]['name']}.txt"
+            mimetype = "text/plain; charset=utf-8"
+        safe_name = re.sub(r'[\\/:*?"<>|\r\n]', "_", filename)
+        headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(safe_name)}"}
+        return Response(data, mimetype=mimetype, headers=headers)
+
+    @app.route("/api/local-lists/<int:list_id>/export", methods=["GET"])
+    def local_lists_export_single(list_id):
+        fmt = str(request.args.get("format") or "txt").lower()
+        active_id = _active_list_id()
+        with state._lock, state._connect() as conn:
+            detail = local_lists.get_list(conn, list_id, active_id)
+        if not detail:
+            return jsonify({"success": False, "error": "名单不存在"}), 404
+        from flask import Response
+
+        if fmt in ("xlsx", "excel"):
+            data = local_lists.export_xlsx([detail])
+            filename = f"{detail['name']}.xlsx"
+            mimetype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        else:
+            data = local_lists.export_txt([detail]).encode("utf-8-sig")
+            filename = f"{detail['name']}.txt"
+            mimetype = "text/plain; charset=utf-8"
+        safe_name = re.sub(r'[\\/:*?"<>|\r\n]', "_", filename)
+        headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(safe_name)}"}
+        return Response(data, mimetype=mimetype, headers=headers)
+
+    @app.route("/api/local-lists/<int:list_id>", methods=["GET"])
+    def local_lists_get(list_id):
+        active_id = _active_list_id()
+        with state._lock, state._connect() as conn:
+            detail = local_lists.get_list(conn, list_id, active_id)
+        if not detail:
+            return jsonify({"success": False, "error": "名单不存在"}), 404
+        return jsonify({"success": True, "list": detail})
+
+    @app.route("/api/local-lists/<int:list_id>", methods=["PUT"])
+    def local_lists_update(list_id):
+        body = request.get_json(silent=True) or {}
+        active_id = _active_list_id()
+        try:
+            with state._lock, state._connect() as conn:
+                detail = local_lists.update_list(
+                    conn,
+                    list_id,
+                    name=body.get("name") if "name" in body else None,
+                    names=body.get("names") if "names" in body else None,
+                    genders=body.get("genders") if "genders" in body else None,
+                    active_id=active_id,
+                )
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        if not detail:
+            return jsonify({"success": False, "error": "名单不存在"}), 404
+        return jsonify({"success": True, "list": detail})
+
+    @app.route("/api/local-lists/<int:list_id>", methods=["DELETE"])
+    def local_lists_delete(list_id):
+        active_id = _active_list_id()
+        with state._lock, state._connect() as conn:
+            ok = local_lists.delete_list(conn, list_id)
+        if active_id == list_id:
+            _set_active_list_id(None)
+        if not ok:
+            return jsonify({"success": False, "error": "名单不存在"}), 404
+        return jsonify({"success": True})
+
+    @app.route("/api/local-lists/<int:list_id>/use", methods=["POST"])
+    def local_lists_use(list_id):
+        with state._lock, state._connect() as conn:
+            detail = local_lists.get_list(conn, list_id, list_id)
+        if not detail:
+            return jsonify({"success": False, "error": "名单不存在"}), 404
+        _set_active_list_id(list_id)
+        detail["active"] = True
+        return jsonify({"success": True, "list": detail})
 
     @app.route("/api/shutdown", methods=["POST"])
     def shutdown():

@@ -17,7 +17,8 @@ SERVICE_SPECS = {
 DEFAULT_CONFIG = {
     "cloud_base": "https://easyclass.zhrhello.top/easycore",
     "cloud_backup_base": "https://easyclass-cf.zhrhello.top/easycore",
-    "webview_max_instances": 4,
+    # 0 表示不限制 WebView 窗口数量
+    "webview_max_instances": 0,
 }
 
 
@@ -203,9 +204,10 @@ def load_config() -> dict:
         cfg.get("cloud_backup_base") or DEFAULT_CONFIG["cloud_backup_base"]
     ).rstrip("/")
     try:
-        cfg["webview_max_instances"] = max(1, int(cfg.get("webview_max_instances") or 4))
+        raw_max = cfg.get("webview_max_instances")
+        cfg["webview_max_instances"] = max(0, int(raw_max if raw_max is not None else 0))
     except Exception:
-        cfg["webview_max_instances"] = 4
+        cfg["webview_max_instances"] = 0
     return cfg
 
 

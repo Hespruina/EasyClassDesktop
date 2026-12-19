@@ -2,12 +2,14 @@
 
 职责：系统托盘、悬浮窗、通知、文件对话框。通过本地 TCP JSON-Lines IPC 暴露能力。
 """
+import json
 import logging
 import os
 import queue
 import sys
 import time
 import threading
+from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
@@ -48,6 +50,57 @@ def _load_icon() -> QIcon:
     return QIcon(pm)
 
 
+def _scan_apps():
+    root = paths.apps_dir()
+    out = []
+    if not root.exists():
+        return out
+    for d in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        manifest_path = d / "ec-package.json"
+        if not manifest_path.exists():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        out.append(
+            {
+                "id": str(manifest.get("id") or d.name),
+                "name": str(manifest.get("name") or d.name),
+                "icon": str(manifest.get("icon") or ""),
+                "shortcut_icon": str(manifest.get("shortcut_icon") or ""),
+                "entry": str(manifest.get("entry") or ""),
+                "install_dir": str(d),
+            }
+        )
+    return out
+
+
+def _icon_for_app(app: dict, fallback: QIcon) -> QIcon:
+    install_dir = Path(app.get("install_dir") or "")
+    candidates = []
+    for key in ("shortcut_icon", "icon"):
+        rel = app.get(key)
+        if rel:
+            candidates.append(install_dir / rel)
+    entry = app.get("entry")
+    if entry:
+        candidates.append(install_dir / entry)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                icon = QIcon(str(cand))
+                if not icon.isNull():
+                    return icon
+        except Exception:
+            continue
+    return fallback
+
+
 class FloatingWindow(QLabel):
     def __init__(self):
         super().__init__()
@@ -86,24 +139,52 @@ class WidgetsApp:
 
         self.tray = QSystemTrayIcon(self.icon, self.app)
         self.tray.setToolTip("EasyClass 课易")
-        menu = QMenu()
-        self.act_open = QAction("打开课易", menu)
-        self.act_open.triggered.connect(lambda: self._call_launcher_async("launcher.show"))
-        self.act_account = QAction("账户中心", menu)
-        self.act_account.triggered.connect(lambda: self._call_launcher_async("easycore.open"))
-        self.act_quit = QAction("退出 EasyClass", menu)
-        self.act_quit.triggered.connect(self._quit_all)
-        menu.addAction(self.act_open)
-        menu.addAction(self.act_account)
-        menu.addSeparator()
-        menu.addAction(self.act_quit)
-        self.tray.setContextMenu(menu)
+        self.menu = QMenu()
+        self.menu.aboutToShow.connect(self._rebuild_menu)
+        self._rebuild_menu()
+        self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
         self.timer = QTimer()
         self.timer.timeout.connect(self._drain_tasks)
         self.timer.start(25)
+
+    def _rebuild_menu(self):
+        old_actions = list(self.menu.actions())
+        self.menu.clear()
+        for action in old_actions:
+            action.deleteLater()
+        act_open = QAction(self.icon, "课易", self.menu)
+        act_open.triggered.connect(lambda: self._call_launcher_async("launcher.show"))
+        self.menu.addAction(act_open)
+        act_account = QAction(self.icon, "账户中心", self.menu)
+        act_account.triggered.connect(lambda: self._call_launcher_async("easycore.open"))
+        self.menu.addAction(act_account)
+        apps = _scan_apps()
+        if apps:
+            self.menu.addSeparator()
+            for app in apps:
+                icon = _icon_for_app(app, self.icon)
+                action = QAction(icon, app["name"], self.menu)
+                package_id = app["id"]
+                action.triggered.connect(
+                    lambda checked=False, pid=package_id: self._launch_app_async(pid)
+                )
+                self.menu.addAction(action)
+        self.menu.addSeparator()
+        act_quit = QAction("退出 EasyClass", self.menu)
+        act_quit.triggered.connect(self._quit_all)
+        self.menu.addAction(act_quit)
+
+    def _launch_app_async(self, package_id: str):
+        def _work():
+            try:
+                launcher.call("app.launch", {"package_id": package_id}, timeout=30.0)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("托盘启动组件失败(%s): %s", package_id, exc)
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _call_launcher_async(self, method):
         def _work():

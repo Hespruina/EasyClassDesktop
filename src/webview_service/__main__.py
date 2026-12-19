@@ -15,8 +15,8 @@ def main() -> int:
         log.info("EasyClassWebview 已在运行，当前进程退出")
         return 0
     cfg = paths.load_config()
-    max_instances = int(cfg.get("webview_max_instances") or 4)
-    log.info("启动 EasyClassWebview，WebView2 实例上限=%s", max_instances)
+    max_instances = int(cfg.get("webview_max_instances") or 0)
+    log.info("启动 EasyClassWebview，窗口数量上限=%s", max_instances if max_instances > 0 else "不限制")
     run_webview_service(max_instances=max_instances)
     return 0
 

@@ -9,6 +9,6 @@
   "icon": "logo.png",
   "shortcut_icon": "logo.ico",
   "shortcut_name": "易点名",
-  "capabilities": ["notify", "fileDialog", "account", "window"],
+  "capabilities": ["notify", "fileDialog", "account", "window", "localLists"],
   "min_core_version": "1.0.0"
 }

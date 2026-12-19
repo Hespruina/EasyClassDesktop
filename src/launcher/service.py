@@ -3,7 +3,9 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -15,6 +17,7 @@ from werkzeug.serving import make_server
 
 from easyclass_sdk import cloud, easycore, ipc, log as log_mod, paths, process, widgets
 from easyclass_sdk.webview_client import WebviewSession
+from easyclass_sdk.ws_hub import WsHub
 
 log = logging.getLogger("launcher")
 
@@ -69,13 +72,24 @@ class LauncherService:
         self._catalog_cache = {"ts": 0.0, "packages": None, "error": None}
         self.install_task = None
         self.main_window_requested = False
+        self._pm_proc = None
         self._webview_session = None
+        self.ws_hub = WsHub()
+        self._account_cache = {
+            "user_id": 0,
+            "name": "游客",
+            "username": "guest",
+            "is_guest": True,
+        }
+        self._account_cache_at = 0.0
 
     # ---------- 启动 ----------
     def start(self, show_ui: bool = True):
         self._boot_services()
         self._ensure_http()
         self._ensure_ipc()
+        threading.Thread(target=self._watch_apps_loop, name="launcher-watch-apps", daemon=True).start()
+        threading.Thread(target=self._watch_account_loop, name="launcher-watch-account", daemon=True).start()
         self._webview_session = WebviewSession(
             LAUNCHER_TOOL_ID,
             on_event=self._on_webview_event,
@@ -119,14 +133,53 @@ class LauncherService:
         def index():
             return send_from_directory(str(launcher.web_dir), "index.html")
 
+        @app.route("/install")
+        def install_page():
+            return send_from_directory(str(launcher.web_dir), "install.html")
+
+        @app.route("/logo.png")
+        def logo_png():
+            logo = paths.resources_dir() / "logo.png"
+            if logo.is_file():
+                return send_from_directory(str(logo.parent), logo.name)
+            return ("", 404)
+
+        @app.route("/favicon.ico")
+        def favicon():
+            icon = paths.resources_dir() / "logo.ico"
+            if icon.is_file():
+                return send_from_directory(str(icon.parent), icon.name)
+            return ("", 404)
+
         @app.route("/api/launcher/state", methods=["GET"])
         def api_state():
             return jsonify(launcher.get_state())
+
+        @app.route("/api/launcher/catalog", methods=["GET"])
+        def api_catalog():
+            force = request.args.get("refresh") in ("1", "true", "yes")
+            data = launcher.get_catalog(force=force)
+            return jsonify({"ok": True, "catalog": data["packages"], "error": data["error"]})
 
         @app.route("/api/launcher/refresh", methods=["POST"])
         def api_refresh():
             data = launcher.get_catalog(force=True)
             return jsonify({"ok": True, "catalog": data["packages"], "error": data["error"]})
+
+        @app.route("/api/launcher/install_window", methods=["POST"])
+        def api_install_window():
+            try:
+                launcher.open_install_window()
+                return jsonify({"ok": True})
+            except Exception as exc:  # noqa: BLE001
+                return jsonify({"ok": False, "error": str(exc)}), 500
+
+        @app.route("/api/launcher/cancel", methods=["POST"])
+        def api_cancel():
+            body = request.get_json(silent=True) or {}
+            task_id = str(body.get("task_id") or "").strip() or None
+            ok, payload = launcher.cancel_task(task_id)
+            return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")})
 
         @app.route("/api/launcher/install", methods=["POST"])
         def api_install():
@@ -188,6 +241,32 @@ class LauncherService:
         def health():
             return jsonify({"ok": True, "status": "ok", "service": "launcher", "pid": os.getpid(), "port": launcher.http_port})
 
+        from flask_sock import Sock
+
+        sock = Sock(app)
+
+        @sock.route("/ws")
+        def ws_events(ws):
+            initial = [("state", launcher.get_state())]
+            task = launcher.get_task()
+            if task:
+                initial.append(("task", task))
+            cached = launcher.get_cached_catalog()
+            if cached is not None:
+                initial.append(("catalog", cached))
+            launcher.ws_hub.add(ws, initial)
+            try:
+                while True:
+                    msg = ws.receive(timeout=30)
+                    if msg is None:
+                        continue
+                    if msg == "ping":
+                        launcher.ws_hub.send_to(ws, "pong", {"ts": time.time()})
+            except Exception:
+                pass
+            finally:
+                launcher.ws_hub.remove(ws)
+
         bind_port = int(getattr(self, "_easycore_port", 0) or 0)
         try:
             server = make_server("127.0.0.1", bind_port, app, threaded=True)
@@ -242,6 +321,12 @@ class LauncherService:
             return {"name": name, "port": info.get("port"), "pid": info.get("pid")}
         if method == "easycore.open":
             threading.Thread(target=self.open_easycore, name="easycore-open", daemon=True).start()
+            return {"ok": True}
+        if method == "app.launch":
+            package_id = str(params.get("package_id") or "").strip()
+            ok, err = self.launch_app(package_id)
+            if not ok:
+                raise ipc.IpcError(err or "启动失败")
             return {"ok": True}
         if method == "shutdown":
             threading.Thread(target=self._shutdown, name="launcher-shutdown", daemon=True).start()
@@ -316,6 +401,31 @@ class LauncherService:
         )
         log.info("已请求打开 EasyCore 账户中心窗口 -> %s", url)
 
+    def open_install_window(self):
+        session = self._webview_session
+        if session is None:
+            return
+        with self._lock:
+            if "install" in session.desired:
+                try:
+                    session.focus_window("install")
+                    return
+                except Exception:
+                    pass
+        url = self.launcher_url.rstrip("/") + "/install"
+        session.create_window(
+            "install",
+            url=url,
+            title="安装组件",
+            width=960,
+            height=760,
+            min_width=760,
+            min_height=560,
+            capabilities=["notify", "window"],
+            persist=False,
+        )
+        log.info("已请求打开安装组件窗口 -> %s", url)
+
     def _on_webview_event(self, name: str, data: dict):
         log.info("Webview 事件 %s: %s", name, data)
         if name in ("window.closed", "window.evicted"):
@@ -326,19 +436,34 @@ class LauncherService:
             if window_id == "main":
                 with self._lock:
                     self.main_window_requested = False
+            if window_id == "install":
+                self.cancel_task()
 
     # ---------- 账户 ----------
-    def get_account(self):
+    def get_account(self, force: bool = False, timeout: float = 35.0):
+        now = time.time()
+        with self._lock:
+            if not force and now - self._account_cache_at < 2.0:
+                return dict(self._account_cache)
         try:
-            easycore.ensure()
-            return easycore.get_user_info(timeout=35.0)
+            user = easycore.get_user_info(timeout=timeout)
         except Exception:
-            return {
+            user = {
                 "user_id": 0,
                 "name": "游客",
                 "username": "guest",
                 "is_guest": True,
             }
+        with self._lock:
+            self._account_cache = dict(user)
+            self._account_cache_at = time.time()
+        return dict(user)
+
+    def get_cached_catalog(self):
+        with self._catalog_lock:
+            if self._catalog_cache["packages"] is None:
+                return None
+            return {"catalog": self._catalog_cache["packages"], "error": self._catalog_cache["error"]}
 
     # ---------- 目录 ----------
     def get_catalog(self, force: bool = False):
@@ -388,26 +513,68 @@ class LauncherService:
             error = f"无法连接云端 EasyCore：{exc}"
         with self._catalog_lock:
             self._catalog_cache = {"ts": time.time(), "packages": packages, "error": error}
+        self.ws_hub.broadcast("catalog", {"catalog": packages, "error": error})
         return {"packages": packages, "error": error}
 
     def get_state(self):
         installed = _scan_installed()
-        catalog = self.get_catalog()
         return {
             "ok": True,
             "launcher": {"version": LAUNCHER_VERSION, "pid": os.getpid(), "url": self.launcher_url},
-            "cloud_base": cloud.active_base() or paths.load_config()["cloud_base"],
             "installed": installed,
-            "catalog": catalog["packages"],
-            "catalog_error": catalog["error"],
             "install_task": self.get_task(),
             "account": self.get_account(),
-            "services": {
-                "easycore": process.service_alive("easycore"),
-                "webview": process.service_alive("webview"),
-                "widgets": process.service_alive("widgets"),
-            },
         }
+
+    def _cached_account(self):
+        with self._lock:
+            return dict(self._account_cache)
+
+    def _make_state(self, installed=None, account=None):
+        return {
+            "ok": True,
+            "launcher": {"version": LAUNCHER_VERSION, "pid": os.getpid(), "url": self.launcher_url},
+            "installed": _scan_installed() if installed is None else installed,
+            "install_task": self.get_task(),
+            "account": self._cached_account() if account is None else account,
+        }
+
+    def _watch_apps_loop(self):
+        """监听本地应用目录变化，变化时通过 WebSocket 立即推送本地应用列表。"""
+        last_key = None
+        while not self._stop.wait(0.8):
+            try:
+                if not self.ws_hub.has_clients():
+                    last_key = None
+                    continue
+                installed = _scan_installed()
+                key = [(a["id"], a["name"], a["version"], a["icon"]) for a in installed]
+                if key != last_key:
+                    last_key = key
+                    self.ws_hub.broadcast("state", self._make_state(installed=installed))
+            except Exception:
+                log.exception("Launcher 本地应用监听异常")
+
+    def _watch_account_loop(self):
+        """监听账号状态变化，变化时通过 WebSocket 立即推送。"""
+        last_key = None
+        while not self._stop.wait(2.0):
+            try:
+                if not self.ws_hub.has_clients():
+                    last_key = None
+                    continue
+                account = self.get_account(force=True, timeout=1.5)
+                key = (
+                    account.get("user_id"),
+                    account.get("username"),
+                    account.get("name"),
+                    bool(account.get("is_guest")),
+                )
+                if key != last_key:
+                    last_key = key
+                    self.ws_hub.broadcast("state", self._make_state(account=account))
+            except Exception:
+                log.exception("Launcher 账号状态监听异常")
 
     # ---------- 安装/卸载任务 ----------
     def start_task(self, mode: str, package_id: str):
@@ -415,6 +582,9 @@ class LauncherService:
             current = self.install_task
             if current and current.get("status") == "running":
                 return False, {"message": "已有安装任务正在进行中，请稍候"}
+            installed_before = any(
+                a["id"].lower() == package_id.lower() for a in _scan_installed()
+            )
             task = {
                 "task_id": uuid.uuid4().hex[:12],
                 "mode": mode,
@@ -425,8 +595,12 @@ class LauncherService:
                 "error": None,
                 "result": None,
                 "started_at": time.time(),
+                "cancel_requested": False,
+                "installed_before": installed_before,
             }
             self.install_task = task
+            snapshot = dict(task)
+        self.ws_hub.broadcast("task", snapshot)
         threading.Thread(target=self._run_package_manager, args=(task,), name="pm-task", daemon=True).start()
         return True, task
 
@@ -440,9 +614,78 @@ class LauncherService:
             return dict(task)
 
     def _update_task(self, task, **changes):
+        terminal = False
         with self._lock:
-            if self.install_task is task:
-                task.update(changes)
+            if self.install_task is not task:
+                return
+            task.update(changes)
+            snapshot = dict(task)
+            terminal = snapshot.get("status") in ("success", "error", "cancelled")
+        self.ws_hub.broadcast("task", snapshot)
+        if terminal:
+            self._broadcast_state()
+
+    def _broadcast_state(self):
+        if not self.ws_hub.has_clients():
+            return
+        self.ws_hub.broadcast("state", self._make_state())
+
+    def cancel_task(self, task_id=None):
+        with self._lock:
+            task = self.install_task
+            if not task or task.get("status") != "running":
+                return False, {"message": "当前没有进行中的任务"}
+            if task_id and task.get("task_id") != task_id:
+                return False, {"message": "任务已变化，请刷新后重试"}
+            task["cancel_requested"] = True
+            task["message"] = "正在中止并清理…"
+            snapshot = dict(task)
+            proc = self._pm_proc
+        self.ws_hub.broadcast("task", snapshot)
+        if proc is not None and proc.poll() is None:
+            process.kill_pid(proc.pid)
+        return True, self.get_task(task_id)
+
+    def _cleanup_aborted(self, task):
+        mode = task.get("mode")
+        package_id = str(task.get("package_id") or "")
+        apps_dir = paths.apps_dir()
+        if not package_id or not apps_dir.exists():
+            return
+        pid_l = package_id.lower()
+        try:
+            entries = list(apps_dir.iterdir())
+            target = None
+            for entry in entries:
+                lname = entry.name.lower()
+                if entry.is_dir() and lname == pid_l and not lname.startswith("."):
+                    target = entry
+                    break
+            for entry in entries:
+                lname = entry.name.lower()
+                if lname.startswith(".staging-" + pid_l + "-"):
+                    shutil.rmtree(entry, ignore_errors=True)
+                elif lname.startswith(".old-" + pid_l + "-"):
+                    if target is None:
+                        try:
+                            os.replace(entry, apps_dir / package_id)
+                            target = apps_dir / package_id
+                        except Exception:
+                            shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        shutil.rmtree(entry, ignore_errors=True)
+            if mode == "install":
+                if not task.get("installed_before") and target is not None:
+                    shutil.rmtree(target, ignore_errors=True)
+            elif mode == "uninstall":
+                if target is not None:
+                    shutil.rmtree(target, ignore_errors=True)
+        except Exception:
+            log.exception("中止后清理应用目录失败: %s", package_id)
+        try:
+            shutil.rmtree(Path(tempfile.gettempdir()) / "EasyClassPackageManager", ignore_errors=True)
+        except Exception:
+            pass
 
     def _run_package_manager(self, task):
         mode = task["mode"]
@@ -475,6 +718,12 @@ class LauncherService:
             self._update_task(task, status="error", error=str(exc), message="无法启动安装程序")
             return
 
+        with self._lock:
+            self._pm_proc = proc
+            cancel_now = bool(task.get("cancel_requested"))
+        if cancel_now:
+            process.kill_pid(proc.pid)
+
         err_lines = []
 
         def _read_err():
@@ -501,6 +750,8 @@ class LauncherService:
                     continue
                 kind = evt.get("event")
                 if kind == "progress":
+                    if task.get("cancel_requested"):
+                        continue
                     self._update_task(
                         task,
                         percent=int(evt.get("percent") or task.get("percent") or 0),
@@ -513,10 +764,29 @@ class LauncherService:
                 elif kind == "error":
                     final_status = "error"
                     self._update_task(task, status="error", error=str(evt.get("message") or "操作失败"), message="操作失败")
-            proc.wait(timeout=30)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill_pid(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
         except Exception as exc:  # noqa: BLE001
-            self._update_task(task, status="error", error=str(exc), message="安装进程异常")
+            if not task.get("cancel_requested"):
+                self._update_task(task, status="error", error=str(exc), message="安装进程异常")
+        finally:
+            with self._lock:
+                if self._pm_proc is proc:
+                    self._pm_proc = None
+
+        if task.get("cancel_requested") and final_status != "success":
+            self._cleanup_aborted(task)
+            message = "已中止卸载并清理" if mode == "uninstall" else "已中止安装并清理"
+            self._update_task(task, status="cancelled", message=message, error=None)
+            log.info("PackageManager 已中止并清理: package=%s mode=%s", package_id, mode)
             return
+
         if final_status is None:
             with self._lock:
                 current_status = task.get("status")
@@ -534,6 +804,21 @@ class LauncherService:
         entry = Path(app["install_dir"]) / app["entry"]
         if not entry.exists():
             return False, f"入口文件不存在: {entry}"
+        try:
+            winfo = paths.read_runtime("webview")
+            if winfo and winfo.get("port") and winfo.get("admin_token"):
+                res = ipc.hello_call(
+                    int(winfo["port"]),
+                    {"role": "admin", "token": str(winfo["admin_token"])},
+                    "window.focus_tool",
+                    {"tool_id": app["id"], "window_id": "main"},
+                    timeout=2.0,
+                )
+                if res and res.get("focused"):
+                    log.info("应用 %s 已在运行，聚焦现有窗口", package_id)
+                    return True, None
+        except Exception:
+            pass
         try:
             proc = process.spawn_detached(entry, [], cwd=entry.parent)
             log.info("已启动应用 %s（PID=%s）: %s", package_id, proc.pid, entry)

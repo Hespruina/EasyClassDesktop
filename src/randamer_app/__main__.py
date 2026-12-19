@@ -94,7 +94,8 @@ def main() -> int:
             height=820,
             min_width=960,
             min_height=640,
-            capabilities=["notify", "fileDialog", "account", "window"],
+            maximized=True,
+            capabilities=["notify", "fileDialog", "account", "window", "localLists"],
         )
         log.info("已请求 Webview 创建易点名窗口")
 

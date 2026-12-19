@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>本地名单</title>
+<style>
+:root{
+  --bg:#0f1419; --surface:#161d24; --surface-2:#1c242d; --surface-3:#232e39;
+  --border:#29333e; --border-strong:#3b4854;
+  --text:#e7edf3; --text-muted:#93a1b0; --text-faint:#7e8b98;
+  --accent:#45f3ff; --accent-ink:#062329; --accent-tint:rgba(69,243,255,.10); --accent-line:rgba(69,243,255,.42);
+  --success:#46b17b; --success-tint:rgba(70,177,123,.12);
+  --warning:#d9a441; --warning-tint:rgba(217,164,65,.12);
+  --danger:#e5655f; --danger-tint:rgba(229,101,95,.10);
+  --male:#5aa9ff; --female:#ff8fbf;
+  --r-sm:4px; --r:8px; --r-modal:16px;
+  --shadow:0 16px 40px rgba(0,0,0,.5);
+  --font-ui:'Noto Sans SC',-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --font-mono:'SFMono-Regular',Consolas,monospace;
+}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{font-family:var(--font-ui);font-size:14px;line-height:1.6;color:var(--text);background:var(--bg);overflow:hidden}
+::selection{background:rgba(69,243,255,.28);color:#fff}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button,input,textarea{font-family:inherit}
+button{cursor:pointer}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:4px}
+
+.topbar{height:64px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 24px;background:var(--surface);border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand-mark{width:36px;height:36px;border-radius:var(--r);background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0}
+.brand-mark img{width:100%;height:100%;object-fit:cover;display:block}
+.brand-title{font-size:17px;font-weight:600;line-height:1.3}
+.brand-sub{font-size:12px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top-actions{display:flex;align-items:center;gap:10px;flex-shrink:0}
+
+.layout{display:flex;height:calc(100vh - 64px);min-height:0}
+.sidebar{width:290px;flex-shrink:0;background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
+.side-head{display:flex;align-items:center;justify-content:space-between;padding:16px 16px 10px;font-size:12px;font-weight:600;color:var(--text-muted);letter-spacing:.5px}
+.side-count{font-family:var(--font-mono);font-weight:400;color:var(--text-faint)}
+.batch-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:0 14px 12px;border-bottom:1px solid var(--border)}
+.batch-toolbar label{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted);margin-right:auto;cursor:pointer}
+.list-items{flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:6px;min-height:0}
+.list-item{display:flex;align-items:flex-start;gap:9px;padding:10px 10px;border:1px solid transparent;border-radius:var(--r);background:var(--surface-2);cursor:pointer;transition:.15s}
+.list-item:hover{border-color:var(--border-strong);background:var(--surface-3)}
+.list-item.active{border-color:var(--accent-line);background:var(--accent-tint)}
+.list-check{margin-top:3px;accent-color:var(--accent);width:14px;height:14px;flex-shrink:0;cursor:pointer}
+.list-item-main{flex:1;min-width:0}
+.list-item-name{font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px;min-width:0}
+.list-item-name span.nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.active-badge{font-size:10px;font-weight:500;color:var(--accent);border:1px solid var(--accent-line);background:var(--accent-tint);border-radius:999px;padding:0 6px;flex-shrink:0}
+.list-item-meta{font-size:11.5px;color:var(--text-faint);margin-top:2px}
+.side-empty{padding:30px 16px;text-align:center;color:var(--text-faint);font-size:12.5px}
+
+.editor{flex:1;min-width:0;display:flex;flex-direction:column;min-height:0}
+.editor-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--text-muted);font-size:13px;text-align:center;padding:30px}
+.editor-empty small{color:var(--text-faint);font-size:12px}
+.editor-inner{flex:1;min-height:0;display:flex;flex-direction:column}
+.editor-head{padding:18px 24px 14px;border-bottom:1px solid var(--border);display:flex;gap:16px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.editor-title-row{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.list-name-input{background:transparent;border:1px solid transparent;border-radius:var(--r-sm);color:var(--text);font-size:20px;font-weight:600;padding:3px 8px;min-width:120px;max-width:420px;width:100%;outline:none}
+.list-name-input:hover{border-color:var(--border)}
+.list-name-input:focus{border-color:var(--accent-line);background:var(--surface-2)}
+.editor-meta{font-size:12px;color:var(--text-faint);margin-top:4px;padding-left:9px;display:flex;gap:12px;align-items:center}
+.save-state{font-family:var(--font-mono);font-size:11.5px}
+.editor-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex-shrink:0}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 13px;border-radius:var(--r-sm);border:1px solid transparent;font-size:12.5px;font-weight:500;transition:.15s;white-space:nowrap}
+.btn-primary{background:var(--accent);color:var(--accent-ink)}
+.btn-primary:hover{filter:brightness(1.06)}
+.btn-ghost{background:var(--surface-2);border-color:var(--border);color:var(--text)}
+.btn-ghost:hover{border-color:var(--border-strong);background:var(--surface-3)}
+.btn-danger{background:var(--danger-tint);border-color:rgba(229,101,95,.3);color:var(--danger)}
+.btn-danger:hover{background:rgba(229,101,95,.18)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn-sm{height:28px;padding:0 10px;font-size:12px}
+
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 24px;border-bottom:1px solid var(--border)}
+.toolbar .spacer{flex:1}
+.toolbar-sep{width:1px;height:20px;background:var(--border);margin:0 2px}
+.batch-bar{display:none;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 24px;background:var(--accent-tint);border-bottom:1px solid var(--accent-line);font-size:12.5px;color:var(--text-muted)}
+.batch-bar.show{display:flex}
+.batch-bar .batch-count{color:var(--accent);font-family:var(--font-mono);margin-right:4px}
+
+.names-wrap{flex:1;overflow-y:auto;padding:18px 24px 24px;min-height:0}
+.names-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:10px}
+.name-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:10px 8px 8px;display:flex;flex-direction:column;align-items:center;gap:7px;min-height:84px;transition:.15s;position:relative}
+.name-card:hover{border-color:var(--border-strong)}
+.name-card.selected{border-color:var(--warning);background:var(--warning-tint)}
+.name-card.editing{border-color:var(--accent-line);grid-column:span 2}
+.name-display{font-size:14px;font-weight:600;color:var(--text);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.name-card.selected .name-display{color:var(--warning)}
+.name-actions{display:flex;gap:5px}
+.icon-btn{width:25px;height:25px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--surface-2);color:var(--text-muted);display:inline-flex;align-items:center;justify-content:center;font-size:12px;padding:0;transition:.15s}
+.icon-btn:hover{border-color:var(--border-strong);color:var(--text)}
+.icon-btn.gender-male{color:var(--male);border-color:rgba(90,169,255,.5);background:rgba(90,169,255,.12)}
+.icon-btn.gender-female{color:var(--female);border-color:rgba(255,143,191,.5);background:rgba(255,143,191,.12)}
+.icon-btn.danger:hover{color:var(--danger);border-color:rgba(229,101,95,.5);background:var(--danger-tint)}
+.name-edit-input{width:100%;min-height:52px;resize:none;background:var(--surface-2);border:1px solid var(--accent-line);border-radius:var(--r-sm);color:var(--text);padding:6px 8px;font-size:13.5px;outline:none}
+.edit-actions{display:flex;gap:6px;width:100%}
+.edit-actions .btn{flex:1;height:26px;padding:0 6px;font-size:12px}
+.names-empty{grid-column:1 / -1;padding:44px 16px;text-align:center;color:var(--text-faint);border:1px dashed var(--border);border-radius:var(--r);font-size:13px}
+
+.modal-mask{position:fixed;inset:0;background:rgba(6,9,12,.72);display:none;align-items:center;justify-content:center;z-index:100;padding:20px}
+.modal-mask.show{display:flex}
+.modal{width:100%;max-width:440px;background:var(--surface);border:1px solid var(--border-strong);border-radius:var(--r-modal);box-shadow:var(--shadow);padding:22px}
+.modal h3{font-size:16px;font-weight:600;margin-bottom:12px}
+.modal p{font-size:13px;color:var(--text-muted);line-height:1.7;margin-bottom:12px;white-space:pre-line}
+.modal input[type=text],.modal textarea{width:100%;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r);color:var(--text);padding:9px 11px;font-size:13.5px;outline:none;resize:vertical}
+.modal input[type=text]:focus,.modal textarea:focus{border-color:var(--accent-line)}
+.modal textarea{min-height:180px;line-height:1.6}
+.modal-hint{font-size:11.5px;color:var(--text-faint);margin-top:6px}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+
+.toast-wrap{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:8px;z-index:200}
+.toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--text);border-radius:var(--r);padding:9px 14px;font-size:12.5px;box-shadow:var(--shadow);max-width:340px;animation:toast-in .2s ease}
+.toast.ok{border-color:rgba(70,177,123,.5)}
+.toast.err{border-color:rgba(229,101,95,.55)}
+@keyframes toast-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark"><img src="/logo.png" alt="" onerror="this.parentNode.textContent='易'"></div>
+    <div>
+      <div class="brand-title">本地名单</div>
+      <div class="brand-sub">名单保存在本地 EasyCore，可随时切换使用</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button class="btn btn-primary btn-sm" id="newListBtn">＋ 新建名单</button>
+    <button class="btn btn-ghost btn-sm" id="closeBtn">关闭</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-head"><span>我的名单</span><span class="side-count" id="listCount">0</span></div>
+    <div class="batch-toolbar">
+      <label><input type="checkbox" id="selectAllLists">全选</label>
+      <button class="btn btn-ghost btn-sm" id="batchExportTxtBtn" disabled>导出TXT</button>
+      <button class="btn btn-ghost btn-sm" id="batchExportXlsxBtn" disabled>导出Excel</button>
+      <button class="btn btn-danger btn-sm" id="batchDeleteListsBtn" disabled>删除</button>
+    </div>
+    <div class="list-items" id="listItems"></div>
+  </aside>
+
+  <section class="editor">
+    <div class="editor-empty" id="editorEmpty">
+      <div>暂无本地名单</div>
+      <small>点击右上角「新建名单」创建第一份本地名单</small>
+    </div>
+    <div class="editor-inner" id="editorInner" style="display:none">
+      <div class="editor-head">
+        <div style="min-width:0;flex:1">
+          <div class="editor-title-row">
+            <input class="list-name-input" id="listNameInput" type="text" maxlength="60" placeholder="名单名称">
+          </div>
+          <div class="editor-meta">
+            <span id="listMeta">共 0 人</span>
+            <span class="save-state" id="saveState">已保存</span>
+          </div>
+        </div>
+        <div class="editor-actions">
+          <button class="btn btn-primary btn-sm" id="useListBtn">使用它</button>
+          <button class="btn btn-ghost btn-sm" id="exportTxtBtn">导出 TXT</button>
+          <button class="btn btn-ghost btn-sm" id="exportXlsxBtn">导出 Excel</button>
+          <button class="btn btn-danger btn-sm" id="deleteListBtn">删除名单</button>
+        </div>
+      </div>
+      <div class="toolbar">
+        <button class="btn btn-ghost btn-sm" id="addNameBtn">＋ 添加名字</button>
+        <button class="btn btn-ghost btn-sm" id="batchAddNamesBtn">批量添加</button>
+        <button class="btn btn-ghost btn-sm" id="multiSelectBtn">多选</button>
+        <button class="btn btn-ghost btn-sm" id="clearNamesBtn">清空名单</button>
+      </div>
+      <div class="batch-bar" id="nameBatchBar">
+        <span class="batch-count" id="nameBatchCount">已选 0 人</span>
+        <button class="btn btn-ghost btn-sm" data-batch-gender="male">设为男</button>
+        <button class="btn btn-ghost btn-sm" data-batch-gender="female">设为女</button>
+        <button class="btn btn-ghost btn-sm" data-batch-gender="">清除性别</button>
+        <button class="btn btn-danger btn-sm" id="batchDeleteNamesBtn">批量删除</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost btn-sm" id="cancelMultiSelectBtn">取消多选</button>
+      </div>
+      <div class="names-wrap">
+        <div class="names-grid" id="namesGrid"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="modal-mask" id="newListModal">
+  <div class="modal">
+    <h3>新建名单</h3>
+    <input type="text" id="newListNameInput" maxlength="60" placeholder="输入名单名称，例如：高一（1）班">
+    <div class="modal-actions">
+      <button class="btn btn-ghost btn-sm" id="newListCancelBtn">取消</button>
+      <button class="btn btn-primary btn-sm" id="newListConfirmBtn">创建</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="batchAddModal">
+  <div class="modal">
+    <h3>批量添加名字</h3>
+    <p>每行一个名字，可用「张三 男」「李四，女」附带性别：</p>
+    <textarea id="batchAddInput" placeholder="张三 男&#10;李四 女&#10;王五&#10;..."></textarea>
+    <div class="modal-hint">重复名字会自动跳过，单个名字最长 20 个字</div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost btn-sm" id="batchAddCancelBtn">取消</button>
+      <button class="btn btn-primary btn-sm" id="batchAddConfirmBtn">添加</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="confirmModal">
+  <div class="modal">
+    <h3 id="confirmTitle">确认</h3>
+    <p id="confirmText"></p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost btn-sm" id="confirmCancelBtn">取消</button>
+      <button class="btn btn-primary btn-sm" id="confirmOkBtn">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+(function(){
+  const $ = (id) => document.getElementById(id);
+  const GENDER_SYMBOL = { male: '♂', female: '♀' };
+  const GENDER_TEXT = { male: '男', female: '女' };
+  const GENDER_LABEL_MAP = {
+    '男': 'male', '男生': 'male', '男同学': 'male', '♂': 'male', 'm': 'male', 'male': 'male',
+    '女': 'female', '女生': 'female', '女同学': 'female', '♀': 'female', 'f': 'female', 'female': 'female'
+  };
+  const MAX_NAMES = 1000;
+  const MAX_NAME_LEN = 20;
+
+  let lists = [];
+  let activeId = null;
+  let currentId = null;
+  let current = null; // {id,name,names,genders,active,updated_at}
+  let batchSelected = new Set();
+  let multiSelectMode = false;
+  let selectedNames = new Set();
+  let editingName = null;
+  let addingName = false;
+  let dirty = false;
+  let saving = false;
+  let saveTimer = null;
+
+  function toast(text, kind){
+    const el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    el.textContent = text;
+    $('toastWrap').appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .25s'; setTimeout(() => el.remove(), 260); }, 2800);
+  }
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  async function api(path, options){
+    const res = await fetch(path, Object.assign({credentials:'same-origin'}, options || {}));
+    let data = null;
+    try { data = await res.json(); } catch(e) {}
+    return { ok: res.ok, status: res.status, data };
+  }
+  function normalizeGender(value){
+    return (value === 'male' || value === 'female') ? value : null;
+  }
+  function parseNameWithGender(line){
+    const raw = String(line || '').trim();
+    if (!raw) return { name: '', gender: null };
+    const m = raw.match(/^(.*?)[\s,，、\t]+([^\s,，、\t]+)$/);
+    if (m){
+      const label = m[2].trim().toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(GENDER_LABEL_MAP, label)){
+        return { name: m[1].trim(), gender: GENDER_LABEL_MAP[label] };
+      }
+    }
+    const last = raw.slice(-1).toLowerCase();
+    if (last === '♂' || last === '♀'){
+      return { name: raw.slice(0, -1).trim(), gender: GENDER_LABEL_MAP[last] };
+    }
+    return { name: raw, gender: null };
+  }
+  function isValidName(name){
+    const len = [...name].length;
+    return len >= 1 && len <= MAX_NAME_LEN;
+  }
+  function genderArrayFromMap(names, genders){
+    return names.map((n, i) => normalizeGender(genders && genders[i]));
+  }
+
+  // ---------- 确认弹窗 ----------
+  let confirmResolver = null;
+  function showConfirm(text, title){
+    $('confirmTitle').textContent = title || '确认';
+    $('confirmText').textContent = text;
+    $('confirmModal').classList.add('show');
+    return new Promise(resolve => { confirmResolver = resolve; });
+  }
+  function closeConfirm(result){
+    $('confirmModal').classList.remove('show');
+    if (confirmResolver){ const r = confirmResolver; confirmResolver = null; r(result); }
+  }
+
+  // ---------- 列表侧栏 ----------
+  function updateBatchToolbar(){
+    const total = lists.length;
+    const selectedValid = new Set();
+    batchSelected.forEach(id => { if (lists.some(l => l.id === id)) selectedValid.add(id); });
+    batchSelected = selectedValid;
+    const count = batchSelected.size;
+    $('batchExportTxtBtn').disabled = count === 0;
+    $('batchExportXlsxBtn').disabled = count === 0;
+    $('batchDeleteListsBtn').disabled = count === 0;
+    const all = $('selectAllLists');
+    all.checked = total > 0 && count === total;
+    all.indeterminate = count > 0 && count < total;
+    all.disabled = total === 0;
+  }
+
+  function renderListItems(){
+    const box = $('listItems');
+    $('listCount').textContent = String(lists.length);
+    if (!lists.length){
+      box.innerHTML = '<div class="side-empty">还没有本地名单<br>点击右上角「新建名单」创建</div>';
+      updateBatchToolbar();
+      return;
+    }
+    box.innerHTML = lists.map(item => {
+      const checked = batchSelected.has(item.id) ? 'checked' : '';
+      const activeCls = item.id === activeId ? ' active' : '';
+      const badge = item.id === activeId ? '<span class="active-badge">当前使用</span>' : '';
+      return `<div class="list-item${activeCls}" data-id="${item.id}">
+        <input type="checkbox" class="list-check" data-check-id="${item.id}" ${checked}>
+        <div class="list-item-main">
+          <div class="list-item-name"><span class="nm">${esc(item.name)}</span>${badge}</div>
+          <div class="list-item-meta">${item.count} 人</div>
+        </div>
+      </div>`;
+    }).join('');
+    box.querySelectorAll('.list-item').forEach(el => {
+      el.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.classList && ev.target.classList.contains('list-check')) return;
+        selectList(Number(el.dataset.id));
+      });
+    });
+    box.querySelectorAll('.list-check').forEach(cb => {
+      cb.addEventListener('click', (ev) => ev.stopPropagation());
+      cb.addEventListener('change', () => {
+        const id = Number(cb.dataset.checkId);
+        if (cb.checked) batchSelected.add(id); else batchSelected.delete(id);
+        updateBatchToolbar();
+      });
+    });
+    updateBatchToolbar();
+  }
+
+  function updateListSummary(saved){
+    const idx = lists.findIndex(l => l.id === saved.id);
+    if (idx >= 0){
+      lists[idx] = Object.assign({}, lists[idx], {
+        name: saved.name,
+        count: saved.count != null ? saved.count : (saved.names ? saved.names.length : lists[idx].count),
+        updated_at: saved.updated_at || lists[idx].updated_at
+      });
+    }
+    renderListItems();
+    if (current && current.id === saved.id){
+      $('listMeta').textContent = `共 ${current.names.length} 人`;
+    }
+  }
+
+  // ---------- 自动保存 ----------
+  function setSaveState(text){ $('saveState').textContent = text; }
+  function scheduleSave(){
+    dirty = true;
+    setSaveState('有未保存的更改');
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { saveTimer = null; saveCurrent(); }, 500);
+  }
+  function markDirty(){
+    dirty = true;
+    scheduleSave();
+  }
+  async function saveCurrent(){
+    if (!current || !dirty) return;
+    if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
+    if (saving) return;
+    dirty = false;
+    saving = true;
+    setSaveState('保存中…');
+    const targetId = current.id;
+    const payload = { name: current.name, names: current.names.slice(), genders: current.genders.slice() };
+    try {
+      const r = await api(`/api/local-lists/${targetId}`, {
+        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+      });
+      if (!r.ok || !r.data || !r.data.success){
+        throw new Error((r.data && r.data.error) || '保存失败');
+      }
+      const saved = r.data.list;
+      if (current && current.id === targetId){
+        current.name = saved.name;
+        current.updated_at = saved.updated_at;
+        if (document.activeElement !== $('listNameInput')) $('listNameInput').value = saved.name;
+      }
+      updateListSummary(saved);
+      setSaveState('已自动保存');
+    } catch (e) {
+      dirty = true;
+      setSaveState('保存失败');
+      toast(e.message || '保存失败', 'err');
+    } finally {
+      saving = false;
+      if (dirty && current) scheduleSave();
+    }
+  }
+  async function flushSave(){
+    if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
+    let guard = 0;
+    while (current && (dirty || saving) && guard < 40){
+      guard++;
+      if (saving){ await new Promise(r => setTimeout(r, 60)); continue; }
+      await saveCurrent();
+    }
+  }
+
+  // ---------- 编辑器渲染 ----------
+  function renderHeader(){
+    if (!current) return;
+    $('listNameInput').value = current.name;
+    $('listMeta').textContent = `共 ${current.names.length} 人`;
+    $('useListBtn').disabled = current.names.length === 0;
+    $('multiSelectBtn').textContent = multiSelectMode ? '退出多选' : '多选';
+  }
+  function renderNameBatchBar(){
+    const bar = $('nameBatchBar');
+    bar.classList.toggle('show', multiSelectMode);
+    $('nameBatchCount').textContent = `已选 ${selectedNames.size} 人`;
+    $('batchDeleteNamesBtn').disabled = selectedNames.size === 0;
+  }
+  function renderNamesGrid(){
+    const grid = $('namesGrid');
+    if (!current){
+      grid.innerHTML = '';
+      return;
+    }
+    let html = '';
+    current.names.forEach((name, idx) => {
+      const gender = normalizeGender(current.genders[idx]);
+      if (editingName === name){
+        html += `<div class="name-card editing">
+          <textarea class="name-edit-input" id="editNameInput" maxlength="${MAX_NAME_LEN}">${esc(name)}</textarea>
+          <div class="edit-actions">
+            <button class="btn btn-primary" data-act="edit-confirm" data-name="${esc(name)}">确认</button>
+            <button class="btn btn-ghost" data-act="edit-cancel">取消</button>
+          </div>
+        </div>`;
+        return;
+      }
+      const selected = multiSelectMode && selectedNames.has(name);
+      const gCls = gender === 'male' ? ' gender-male' : (gender === 'female' ? ' gender-female' : '');
+      html += `<div class="name-card${selected ? ' selected' : ''}" data-name="${esc(name)}">
+        <div class="name-display" title="${esc(name)}">${esc(name)}</div>
+        <div class="name-actions">
+          <button class="icon-btn" data-act="edit" data-name="${esc(name)}" title="编辑姓名">✎</button>
+          <button class="icon-btn${gCls}" data-act="gender" data-name="${esc(name)}" title="性别：${gender ? GENDER_TEXT[gender] : '未设置'}（点击切换）">${gender ? GENDER_SYMBOL[gender] : '－'}</button>
+          <button class="icon-btn danger" data-act="delete" data-name="${esc(name)}" title="删除姓名">✕</button>
+        </div>
+      </div>`;
+    });
+    if (addingName){
+      html += `<div class="name-card editing">
+        <textarea class="name-edit-input" id="addNameInput" maxlength="${MAX_NAME_LEN}" placeholder="输入姓名，可写“张三 男”"></textarea>
+        <div class="edit-actions">
+          <button class="btn btn-primary" data-act="add-confirm">确认</button>
+          <button class="btn btn-ghost" data-act="add-cancel">取消</button>
+        </div>
+      </div>`;
+    }
+    if (!html){
+      html = '<div class="names-empty">这份名单还没有名字，点击「添加名字」或「批量添加」开始录入</div>';
+    }
+    grid.innerHTML = html;
+    grid.querySelectorAll('[data-act]').forEach(btn => btn.addEventListener('click', onGridAction));
+    grid.querySelectorAll('.name-card[data-name]').forEach(card => {
+      card.addEventListener('click', (ev) => {
+        if (!multiSelectMode) return;
+        if (ev.target.closest('button')) return;
+        const name = card.dataset.name;
+        if (selectedNames.has(name)) selectedNames.delete(name); else selectedNames.add(name);
+        renderNamesGrid();
+        renderNameBatchBar();
+      });
+    });
+    if (editingName !== null){
+      const input = $('editNameInput');
+      if (input){
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && !ev.shiftKey){ ev.preventDefault(); confirmEditName(); }
+          else if (ev.key === 'Escape'){ cancelEditName(); }
+        });
+      }
+    }
+    if (addingName){
+      const input = $('addNameInput');
+      if (input){
+        input.focus();
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && !ev.shiftKey){ ev.preventDefault(); confirmAddName(); }
+          else if (ev.key === 'Escape'){ cancelAddName(); }
+        });
+      }
+    }
+    renderHeader();
+    renderNameBatchBar();
+  }
+  function renderEditor(){
+    if (!current){
+      $('editorEmpty').style.display = 'flex';
+      $('editorInner').style.display = 'none';
+      return;
+    }
+    $('editorEmpty').style.display = 'none';
+    $('editorInner').style.display = 'flex';
+    renderNamesGrid();
+  }
+
+  // ---------- 名单数据操作 ----------
+  function confirmEditName(){
+    if (editingName === null || !current) return;
+    const input = $('editNameInput');
+    const newName = (input ? input.value : '').trim();
+    if (!newName){ toast('请输入有效的姓名', 'err'); if (input) input.focus(); return; }
+    if (!isValidName(newName)){ toast(`姓名长度需为 1-${MAX_NAME_LEN} 个字`, 'err'); if (input) input.focus(); return; }
+    if (newName !== editingName && current.names.includes(newName)){ toast('该姓名已存在', 'err'); if (input) input.focus(); return; }
+    const idx = current.names.indexOf(editingName);
+    if (idx >= 0) current.names[idx] = newName;
+    if (selectedNames.has(editingName)){ selectedNames.delete(editingName); selectedNames.add(newName); }
+    editingName = null;
+    markDirty();
+    renderNamesGrid();
+  }
+  function cancelEditName(){
+    editingName = null;
+    renderNamesGrid();
+  }
+  function confirmAddName(){
+    if (!current) return;
+    const input = $('addNameInput');
+    const raw = (input ? input.value : '').trim();
+    if (!raw){ toast('请输入有效的姓名', 'err'); if (input) input.focus(); return; }
+    const parsed = parseNameWithGender(raw);
+    const name = parsed.name;
+    if (!name){ toast('请输入有效的姓名', 'err'); return; }
+    if (!isValidName(name)){ toast(`姓名长度需为 1-${MAX_NAME_LEN} 个字`, 'err'); return; }
+    if (current.names.includes(name)){ toast('该姓名已存在', 'err'); return; }
+    if (current.names.length >= MAX_NAMES){ toast(`名单人数已达上限（${MAX_NAMES} 人）`, 'err'); return; }
+    current.names.push(name);
+    current.genders.push(normalizeGender(parsed.gender));
+    addingName = false;
+    markDirty();
+    renderNamesGrid();
+  }
+  function cancelAddName(){
+    addingName = false;
+    renderNamesGrid();
+  }
+  async function deleteNameByName(name){
+    if (!current) return;
+    const ok = await showConfirm(`确定要删除「${name}」吗？`, '删除姓名');
+    if (!ok) return;
+    const idx = current.names.indexOf(name);
+    if (idx < 0) return;
+    current.names.splice(idx, 1);
+    current.genders.splice(idx, 1);
+    selectedNames.delete(name);
+    if (editingName === name) editingName = null;
+    markDirty();
+    renderNamesGrid();
+  }
+  function cycleGender(name){
+    if (!current) return;
+    const idx = current.names.indexOf(name);
+    if (idx < 0) return;
+    const cur = normalizeGender(current.genders[idx]);
+    const next = cur === null ? 'male' : (cur === 'male' ? 'female' : null);
+    current.genders[idx] = next;
+    markDirty();
+    renderNamesGrid();
+  }
+  function onGridAction(ev){
+    const btn = ev.currentTarget;
+    const act = btn.dataset.act;
+    if (act === 'edit'){
+      editingName = btn.dataset.name;
+      addingName = false;
+      renderNamesGrid();
+    } else if (act === 'edit-confirm'){
+      confirmEditName();
+    } else if (act === 'edit-cancel'){
+      cancelEditName();
+    } else if (act === 'add-confirm'){
+      confirmAddName();
+    } else if (act === 'add-cancel'){
+      cancelAddName();
+    } else if (act === 'gender'){
+      cycleGender(btn.dataset.name);
+    } else if (act === 'delete'){
+      deleteNameByName(btn.dataset.name);
+    }
+  }
+
+  // ---------- 加载 / 切换名单 ----------
+  async function loadLists(initial){
+    const r = await api('/api/local-lists');
+    if (!r.ok || !r.data || !r.data.success){ toast('读取本地名单失败', 'err'); return; }
+    lists = r.data.lists || [];
+    activeId = r.data.active_id != null ? Number(r.data.active_id) : null;
+    // 清理已经不存在的批量选择
+    batchSelected.forEach(id => { if (!lists.some(l => l.id === id)) batchSelected.delete(id); });
+    renderListItems();
+    if (initial){
+      if (activeId && lists.some(l => l.id === activeId)){
+        await selectList(activeId, true);
+      } else if (lists.length){
+        await selectList(lists[0].id, true);
+      } else {
+        currentId = null; current = null; renderEditor();
+      }
+    } else if (currentId && lists.some(l => l.id === currentId)){
+      // 当前名单仍在，保留
+    } else if (lists.length){
+      await selectList(activeId && lists.some(l => l.id === activeId) ? activeId : lists[0].id, true);
+    } else {
+      currentId = null; current = null; renderEditor();
+    }
+  }
+  async function selectList(id, skipFlush){
+    if (!skipFlush) await flushSave();
+    if (currentId === id && current) return;
+    const r = await api(`/api/local-lists/${id}`);
+    if (!r.ok || !r.data || !r.data.success){
+      toast('读取名单失败', 'err');
+      return;
+    }
+    currentId = id;
+    current = r.data.list;
+    current.names = Array.isArray(current.names) ? current.names.slice() : [];
+    current.genders = genderArrayFromMap(current.names, current.genders);
+    multiSelectMode = false;
+    selectedNames.clear();
+    editingName = null;
+    addingName = false;
+    dirty = false;
+    setSaveState('已保存');
+    renderListItems();
+    renderEditor();
+  }
+
+  // ---------- 导出 ----------
+  function triggerDownload(url){
+    const a = document.createElement('a');
+    a.href = url;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 500);
+  }
+  async function exportSingle(format){
+    if (!current) return;
+    await flushSave();
+    triggerDownload(`/api/local-lists/${current.id}/export?format=${format}`);
+  }
+  function exportBatch(format){
+    const ids = Array.from(batchSelected);
+    if (!ids.length){ toast('请先勾选要导出的名单', 'err'); return; }
+    triggerDownload(`/api/local-lists/export?ids=${ids.join(',')}&format=${format}`);
+  }
+
+  // ---------- 顶部与侧栏事件 ----------
+  $('newListBtn').addEventListener('click', () => {
+    $('newListNameInput').value = '';
+    $('newListModal').classList.add('show');
+    setTimeout(() => $('newListNameInput').focus(), 30);
+  });
+  $('newListCancelBtn').addEventListener('click', () => $('newListModal').classList.remove('show'));
+  $('newListModal').addEventListener('click', (ev) => { if (ev.target === $('newListModal')) $('newListModal').classList.remove('show'); });
+  async function createNewList(){
+    const name = $('newListNameInput').value.trim();
+    if (!name){ toast('请输入名单名称', 'err'); return; }
+    if (lists.some(l => l.name.toLowerCase() === name.toLowerCase())){ toast('已存在同名名单', 'err'); return; }
+    const r = await api('/api/local-lists', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ name, names: [], genders: [] })
+    });
+    if (!r.ok || !r.data || !r.data.success){ toast((r.data && r.data.error) || '创建失败', 'err'); return; }
+    $('newListModal').classList.remove('show');
+    await flushSave();
+    currentId = null; current = null;
+    await loadLists(false);
+    await selectList(r.data.list.id, true);
+    toast('已创建名单', 'ok');
+  }
+  $('newListConfirmBtn').addEventListener('click', createNewList);
+  $('newListNameInput').addEventListener('keydown', (ev) => { if (ev.key === 'Enter'){ ev.preventDefault(); createNewList(); } });
+
+  $('closeBtn').addEventListener('click', async () => {
+    await flushSave();
+    try {
+      if (window.easyclass && window.easyclass.call){ await window.easyclass.call('window.close', {}); return; }
+    } catch(e) {}
+    window.close();
+  });
+
+  $('selectAllLists').addEventListener('change', (ev) => {
+    if (ev.target.checked) batchSelected = new Set(lists.map(l => l.id));
+    else batchSelected = new Set();
+    renderListItems();
+  });
+  $('batchExportTxtBtn').addEventListener('click', () => exportBatch('txt'));
+  $('batchExportXlsxBtn').addEventListener('click', () => exportBatch('xlsx'));
+  $('batchDeleteListsBtn').addEventListener('click', async () => {
+    const ids = Array.from(batchSelected);
+    if (!ids.length) return;
+    const ok = await showConfirm(`确定要删除选中的 ${ids.length} 份名单吗？此操作不可恢复。`, '批量删除名单');
+    if (!ok) return;
+    const r = await api('/api/local-lists/batch-delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ ids })
+    });
+    if (!r.ok || !r.data || !r.data.success){ toast((r.data && r.data.error) || '删除失败', 'err'); return; }
+    batchSelected.clear();
+    if (ids.includes(currentId)){ currentId = null; current = null; }
+    dirty = false;
+    await loadLists(false);
+    toast('已删除选中的名单', 'ok');
+  });
+
+  // ---------- 编辑器事件 ----------
+  $('listNameInput').addEventListener('change', () => {
+    if (!current) return;
+    const newName = $('listNameInput').value.trim();
+    if (!newName){
+      $('listNameInput').value = current.name;
+      toast('名单名称不能为空', 'err');
+      return;
+    }
+    if (newName === current.name) return;
+    if (lists.some(l => l.id !== current.id && l.name.toLowerCase() === newName.toLowerCase())){
+      $('listNameInput').value = current.name;
+      toast('已存在同名名单', 'err');
+      return;
+    }
+    current.name = newName;
+    markDirty();
+  });
+  $('listNameInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter'){ ev.preventDefault(); $('listNameInput').blur(); }
+  });
+
+  $('useListBtn').addEventListener('click', async () => {
+    if (!current) return;
+    if (!current.names.length){ toast('名单为空，无法使用', 'err'); return; }
+    await flushSave();
+    const r = await api(`/api/local-lists/${current.id}/use`, { method: 'POST' });
+    if (!r.ok || !r.data || !r.data.success){ toast((r.data && r.data.error) || '操作失败', 'err'); return; }
+    activeId = current.id;
+    renderListItems();
+    const payload = {
+      id: current.id,
+      name: current.name,
+      names: current.names.slice(),
+      genders: current.genders.slice()
+    };
+    try {
+      if (window.easyclass && window.easyclass.call){
+        await window.easyclass.call('useLocalList', { list: payload });
+        return;
+      }
+    } catch (e) {
+      toast(e && e.message ? e.message : '应用名单失败', 'err');
+      return;
+    }
+    toast('已设为当前名单', 'ok');
+  });
+  $('exportTxtBtn').addEventListener('click', () => exportSingle('txt'));
+  $('exportXlsxBtn').addEventListener('click', () => exportSingle('xlsx'));
+  $('deleteListBtn').addEventListener('click', async () => {
+    if (!current) return;
+    const name = current.name;
+    const ok = await showConfirm(`确定要删除名单「${name}」吗？此操作不可恢复。`, '删除名单');
+    if (!ok) return;
+    if (saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
+    dirty = false;
+    const r = await api(`/api/local-lists/${current.id}`, { method: 'DELETE' });
+    if (!r.ok || !r.data || !r.data.success){ toast((r.data && r.data.error) || '删除失败', 'err'); return; }
+    currentId = null; current = null;
+    await loadLists(false);
+    toast('已删除名单', 'ok');
+  });
+
+  $('addNameBtn').addEventListener('click', () => {
+    if (!current) return;
+    if (current.names.length >= MAX_NAMES){ toast(`名单人数已达上限（${MAX_NAMES} 人）`, 'err'); return; }
+    addingName = true;
+    editingName = null;
+    renderNamesGrid();
+    const wrap = document.querySelector('.names-wrap');
+    if (wrap) wrap.scrollTop = wrap.scrollHeight;
+  });
+  $('batchAddNamesBtn').addEventListener('click', () => {
+    if (!current) return;
+    $('batchAddInput').value = '';
+    $('batchAddModal').classList.add('show');
+    setTimeout(() => $('batchAddInput').focus(), 30);
+  });
+  $('batchAddCancelBtn').addEventListener('click', () => $('batchAddModal').classList.remove('show'));
+  $('batchAddModal').addEventListener('click', (ev) => { if (ev.target === $('batchAddModal')) $('batchAddModal').classList.remove('show'); });
+  $('batchAddConfirmBtn').addEventListener('click', () => {
+    if (!current) return;
+    const text = $('batchAddInput').value || '';
+    const lines = text.split(/\r?\n/);
+    const existing = new Set(current.names);
+    let added = 0, dup = 0, invalid = 0, overflow = 0;
+    for (const line of lines){
+      const raw = line.trim();
+      if (!raw) continue;
+      const parsed = parseNameWithGender(raw);
+      const name = parsed.name;
+      if (!name || !isValidName(name)){ invalid++; continue; }
+      if (existing.has(name)){ dup++; continue; }
+      if (current.names.length >= MAX_NAMES){ overflow++; continue; }
+      existing.add(name);
+      current.names.push(name);
+      current.genders.push(normalizeGender(parsed.gender));
+      added++;
+    }
+    $('batchAddModal').classList.remove('show');
+    if (added > 0){ markDirty(); renderNamesGrid(); }
+    const msgs = [`已添加 ${added} 人`];
+    if (dup) msgs.push(`跳过重复 ${dup} 个`);
+    if (invalid) msgs.push(`跳过不合规 ${invalid} 个`);
+    if (overflow) msgs.push(`超出上限跳过 ${overflow} 个`);
+    toast(msgs.join('，'), added > 0 ? 'ok' : 'err');
+  });
+  $('multiSelectBtn').addEventListener('click', () => {
+    multiSelectMode = !multiSelectMode;
+    if (!multiSelectMode) selectedNames.clear();
+    renderNamesGrid();
+  });
+  $('cancelMultiSelectBtn').addEventListener('click', () => {
+    multiSelectMode = false;
+    selectedNames.clear();
+    renderNamesGrid();
+  });
+  $('clearNamesBtn').addEventListener('click', async () => {
+    if (!current) return;
+    if (!current.names.length){ toast('名单已经为空'); return; }
+    const ok = await showConfirm(`确定要清空所有 ${current.names.length} 个名字吗？此操作不可恢复。`, '清空名单');
+    if (!ok) return;
+    current.names = [];
+    current.genders = [];
+    selectedNames.clear();
+    editingName = null;
+    addingName = false;
+    markDirty();
+    renderNamesGrid();
+  });
+  $('batchDeleteNamesBtn').addEventListener('click', async () => {
+    if (!current || selectedNames.size === 0){ toast('请先选择要删除的名字', 'err'); return; }
+    const count = selectedNames.size;
+    const ok = await showConfirm(`确定要删除选中的 ${count} 个名字吗？`, '批量删除');
+    if (!ok) return;
+    const keepNames = [];
+    const keepGenders = [];
+    current.names.forEach((name, idx) => {
+      if (selectedNames.has(name)) return;
+      keepNames.push(name);
+      keepGenders.push(current.genders[idx]);
+    });
+    current.names = keepNames;
+    current.genders = keepGenders;
+    selectedNames.clear();
+    markDirty();
+    renderNamesGrid();
+  });
+  document.querySelectorAll('[data-batch-gender]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!current || selectedNames.size === 0) return;
+      const value = normalizeGender(btn.dataset.batchGender);
+      current.names.forEach((name, idx) => {
+        if (selectedNames.has(name)) current.genders[idx] = value;
+      });
+      markDirty();
+      renderNamesGrid();
+    });
+  });
+
+  // 确认弹窗事件
+  $('confirmOkBtn').addEventListener('click', () => closeConfirm(true));
+  $('confirmCancelBtn').addEventListener('click', () => closeConfirm(false));
+  $('confirmModal').addEventListener('click', (ev) => { if (ev.target === $('confirmModal')) closeConfirm(false); });
+
+  loadLists(true);
+})();
+</script>
+</body>
+</html>

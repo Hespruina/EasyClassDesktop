@@ -27,9 +27,9 @@ button{font-family:inherit;cursor:pointer}
 
 .topbar{display:flex;align-items:center;justify-content:space-between;padding:18px 28px;border-bottom:1px solid var(--border);background:var(--surface)}
 .brand{display:flex;align-items:center;gap:12px}
-.brand-mark{width:34px;height:34px;border-radius:var(--r);background:var(--accent);color:var(--accent-ink);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px;letter-spacing:-.5px}
+.brand-mark{width:34px;height:34px;border-radius:var(--r);background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px;letter-spacing:-.5px;flex-shrink:0;overflow:hidden}
+.brand-mark img{width:100%;height:100%;object-fit:cover;display:block}
 .brand-title{font-size:16px;font-weight:600;letter-spacing:.2px}
-.brand-sub{font-size:12px;color:var(--text-muted)}
 .top-right{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--text-muted)}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);font-size:12px;color:var(--text-muted)}
 .dot{width:6px;height:6px;border-radius:50%;background:var(--border-strong)}
@@ -83,14 +83,11 @@ button{font-family:inherit;cursor:pointer}
 <body>
 <div class="topbar">
   <div class="brand">
-    <div class="brand-mark">EC</div>
-    <div>
-      <div class="brand-title">EasyClass 账户中心</div>
-      <div class="brand-sub">云端账号 · 由云端 EasyCore 统一认证</div>
-    </div>
+    <div class="brand-mark"><img src="/logo.png" alt="" onerror="this.parentNode.textContent='EC'"></div>
+    <div class="brand-title">EasyClass 账户中心</div>
   </div>
   <div class="top-right">
-    <span class="pill"><span class="dot" id="cloudDot"></span><span id="cloudText">云端服务检测中…</span></span>
+    <span class="pill"><span id="cloudText">云端服务检测中…</span></span>
   </div>
 </div>
 
@@ -132,17 +129,7 @@ button{font-family:inherit;cursor:pointer}
     </div>
   </div>
 
-  <div class="card">
-    <div class="card-title">本地运行状态</div>
-    <div class="card-desc">本地 EasyCore 仅负责登录态共享、工具发现与端口分配；账号与业务数据均由云端 EasyCore 管理。</div>
-    <div class="info-grid">
-      <div class="info-cell"><div class="info-label">本地服务端口</div><div class="info-value accent" id="infoPort">-</div></div>
-      <div class="info-cell"><div class="info-label">运行中工具</div><div class="info-value" id="infoTools">0</div></div>
-      <div class="info-cell" style="grid-column:1 / -1"><div class="info-label">云端 EasyCore</div><div class="info-value" id="infoCloud">-</div></div>
-    </div>
-  </div>
-
-  <div class="footer-note">登录态由云端 EasyCore 认证并暂存在本机 EasyCore，供桌面应用共享使用</div>
+  <div class="footer-note">此处登录的账号供您在EasyClass各组件内使用</div>
 </div>
 
 <script>
@@ -166,23 +153,21 @@ button{font-family:inherit;cursor:pointer}
     else if(params.get('login') === 'success') setMsg('云端账号登录成功，登录态已同步到本地 EasyCore', 'ok');
   }
 
+  function renderStatus(data){
+    if(!data) return;
+    if(data.cloud_connected === false){
+      $('cloudText').textContent = '云端不可达';
+    } else {
+      $('cloudText').textContent = data.logged_in ? '云端账号已登录' : '云端服务正常';
+    }
+  }
+
   async function refreshHealth(){
     try {
       const res = await fetch('/health', {credentials:'same-origin'});
-      const data = await res.json();
-      $('infoPort').textContent = data.port || '-';
-      $('infoTools').textContent = data.tools != null ? data.tools : '-';
-      $('infoCloud').textContent = data.cloud_base || '-';
-      if(data.cloud_connected === false){
-        $('cloudText').textContent = '云端不可达';
-        $('cloudDot').className = 'dot off';
-      } else {
-        $('cloudText').textContent = data.logged_in ? '云端账号已登录' : '云端服务正常';
-        $('cloudDot').className = 'dot ok';
-      }
+      renderStatus(await res.json());
     } catch(e) {
       $('cloudText').textContent = '本地服务异常';
-      $('cloudDot').className = 'dot off';
     }
   }
 
@@ -239,9 +224,48 @@ button{font-family:inherit;cursor:pointer}
     } finally { setLoading(btn, false); }
   });
 
+  let ws = null;
+  let wsRetryTimer = null;
+
+  function handleWsMessage(ev){
+    let msg = null;
+    try { msg = JSON.parse(ev.data); } catch(e) { return; }
+    if(!msg || !msg.event) return;
+    const data = msg.data || {};
+    if(msg.event === 'user'){
+      renderUser(data.user || null);
+    } else if(msg.event === 'status'){
+      renderStatus(data);
+    }
+  }
+
+  function scheduleWsRetry(){
+    if(wsRetryTimer) return;
+    wsRetryTimer = setTimeout(() => { wsRetryTimer = null; connectWs(); }, 1000);
+  }
+
+  function connectWs(){
+    if(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    try {
+      ws = new WebSocket(proto + '//' + location.host + '/ws');
+    } catch(e) {
+      scheduleWsRetry();
+      return;
+    }
+    ws.onmessage = handleWsMessage;
+    ws.onclose = () => { ws = null; scheduleWsRetry(); };
+    ws.onerror = () => { try { ws && ws.close(); } catch(e) {} };
+  }
+
   readErrorFromUrl();
   refreshUser();
-  setInterval(refreshHealth, 8000);
+  connectWs();
+  setInterval(() => {
+    if(ws && ws.readyState === WebSocket.OPEN){
+      try { ws.send('ping'); } catch(e) {}
+    }
+  }, 20000);
 })();
 </script>
 </body>
