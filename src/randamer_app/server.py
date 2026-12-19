@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 import mimetypes
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -142,6 +143,95 @@ def find_randamer_dir(app_root: Path) -> Path:
         if (cand / "index.html").exists():
             return cand
     return candidates[0]
+
+
+# ---------- 用户上传的背景音乐（桌面端存 EasyClassDesktop 数据目录） ----------
+# 目录：<EasyClassDesktop 数据目录>/data/randamer/music
+MUSIC_ROLES = ("idle", "draw")
+MUSIC_MAX_BYTES = 200 * 1024 * 1024
+MUSIC_ALLOWED_EXTS = {".mp3", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".opus", ".webm"}
+MUSIC_EXT_BY_MIME = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/oga": ".oga",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+    "audio/opus": ".opus",
+    "audio/webm": ".webm",
+}
+
+
+def music_dir() -> Path:
+    p = paths.app_data_dir() / "randamer" / "music"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _music_library_path() -> Path:
+    return music_dir() / "library.json"
+
+
+def load_music_library() -> dict:
+    data = paths.read_json(_music_library_path(), {})
+    tracks = data.get("tracks") if isinstance(data, dict) else None
+    if not isinstance(tracks, dict):
+        tracks = {}
+    return {"tracks": tracks}
+
+
+def save_music_library(data: dict) -> None:
+    paths.write_json_atomic(_music_library_path(), data)
+
+
+def _safe_music_file(name, folder: Path):
+    if not isinstance(name, str) or not name:
+        return None
+    candidate = (folder / Path(name).name).resolve()
+    try:
+        candidate.relative_to(folder.resolve())
+    except ValueError:
+        return None
+    return candidate
+
+
+def music_track_info(role: str, library: dict):
+    entry = (library.get("tracks") or {}).get(role)
+    if not isinstance(entry, dict):
+        return None
+    folder = music_dir()
+    path = _safe_music_file(entry.get("file") or "", folder)
+    if path is None or not path.is_file():
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    return {
+        "name": str(entry.get("name") or path.name),
+        "size": size,
+        "type": str(entry.get("type") or "audio/mpeg"),
+        "updatedAt": int(entry.get("updatedAt") or 0),
+        "file": path.name,
+    }
+
+
+def music_public_tracks(library: dict) -> dict:
+    out = {}
+    for role in MUSIC_ROLES:
+        info = music_track_info(role, library)
+        if info:
+            info = {k: info[k] for k in ("name", "size", "type", "updatedAt")}
+        out[role] = info
+    return out
 
 
 class CloudProxy:
@@ -357,6 +447,130 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    # ---------- 本地背景音乐（用户自行上传） ----------
+    def _local_music_library(self):
+        library = load_music_library()
+        self._send_json(200, {
+            "success": True,
+            "desktop": True,
+            "dir": str(music_dir()),
+            "tracks": music_public_tracks(library),
+        })
+
+    def _local_music_file(self, role: str):
+        if role not in MUSIC_ROLES:
+            return self._send_json(404, {"success": False, "error": "未知的音乐角色"})
+        library = load_music_library()
+        info = music_track_info(role, library)
+        if not info:
+            return self._send_json(404, {"success": False, "error": "尚未上传该音乐"})
+        path = music_dir() / info["file"]
+        try:
+            body = path.read_bytes()
+        except OSError:
+            return self._send_json(404, {"success": False, "error": "音乐文件不存在"})
+        mime = info["type"] or mimetypes.guess_type(str(path))[0] or "audio/mpeg"
+        return self._send(200, body, mime)
+
+    def _local_music_upload(self, role: str):
+        if role not in MUSIC_ROLES:
+            return self._send_json(404, {"success": False, "error": "未知的音乐角色"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return self._send_json(400, {"success": False, "error": "音频文件为空，请选择有效的音频文件"})
+        if length > MUSIC_MAX_BYTES:
+            return self._send_json(413, {"success": False, "error": "音频文件过大（上限 200 MB）"})
+        raw_name = self.headers.get("X-File-Name") or ""
+        try:
+            name = urllib.parse.unquote(raw_name).strip()
+        except Exception:
+            name = raw_name.strip()
+        name = Path(name.replace("\\", "/")).name.strip() or f"{role}.mp3"
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        ext = Path(name).suffix.lower()
+        if ext not in MUSIC_ALLOWED_EXTS:
+            ext = MUSIC_EXT_BY_MIME.get(content_type, "")
+        if ext not in MUSIC_ALLOWED_EXTS:
+            return self._send_json(415, {
+                "success": False,
+                "error": "不支持的音频格式（支持 MP3 / WAV / OGG / M4A / AAC / FLAC / OPUS / WEBM）",
+            })
+        if not content_type.startswith("audio/"):
+            content_type = mimetypes.types_map.get(ext) or "audio/mpeg"
+        if Path(name).suffix.lower() not in MUSIC_ALLOWED_EXTS:
+            name = Path(name).stem + ext
+        display_name = name[:200]
+
+        folder = music_dir()
+        target = folder / f"{role}{ext}"
+        tmp = folder / f".{role}.{int(time.time() * 1000)}.upload.tmp"
+        try:
+            remaining = length
+            with open(tmp, "wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+            if remaining != 0 or tmp.stat().st_size <= 0:
+                raise IOError("上传中断或文件为空")
+            tmp.replace(target)
+            # 清理该角色此前留下的其它扩展名文件
+            for candidate in folder.glob(f"{role}.*"):
+                if candidate != target and candidate.suffix.lower() in MUSIC_ALLOWED_EXTS:
+                    try:
+                        candidate.unlink()
+                    except OSError:
+                        pass
+            library = load_music_library()
+            tracks = library.setdefault("tracks", {})
+            tracks[role] = {
+                "file": target.name,
+                "name": display_name,
+                "type": content_type,
+                "size": target.stat().st_size,
+                "updatedAt": int(time.time() * 1000),
+            }
+            save_music_library(library)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            log.warning("保存本地音乐失败 %s: %s", role, exc)
+            return self._send_json(500, {"success": False, "error": f"保存音乐失败: {exc}"})
+        info = music_track_info(role, library)
+        public = {k: info[k] for k in ("name", "size", "type", "updatedAt")} if info else None
+        return self._send_json(200, {"success": True, "track": public, "dir": str(folder)})
+
+    def _local_music_delete(self, role: str):
+        if role not in MUSIC_ROLES:
+            return self._send_json(404, {"success": False, "error": "未知的音乐角色"})
+        library = load_music_library()
+        tracks = library.setdefault("tracks", {})
+        entry = tracks.pop(role, None)
+        folder = music_dir()
+        if isinstance(entry, dict):
+            path = _safe_music_file(entry.get("file") or "", folder)
+            if path is not None:
+                try:
+                    if path.is_file():
+                        path.unlink()
+                except OSError as exc:
+                    log.warning("删除本地音乐失败 %s: %s", role, exc)
+        for candidate in folder.glob(f"{role}.*"):
+            if candidate.suffix.lower() in MUSIC_ALLOWED_EXTS:
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+        save_music_library(library)
+        return self._send_json(200, {"success": True})
+
     # ---------- 路由分发 ----------
     def do_GET(self):  # noqa: N802
         self._dispatch("GET")
@@ -404,6 +618,10 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
                     return self._send_json(200, {"success": True, "user": self._local_user()})
                 if path == "/api/user":
                     return self._send_json(200, self._local_user())
+                if path == "/api/local-music/library":
+                    return self._local_music_library()
+                if path.startswith("/api/local-music/file/"):
+                    return self._local_music_file(path[len("/api/local-music/file/"):])
                 if path == "/api/local-lists" or path.startswith("/api/local-lists/"):
                     return self._local_easycore_proxy("GET" if method == "GET" else "HEAD", path, query, b"")
                 if path == "/api/randamer/ws":
@@ -421,6 +639,13 @@ class RandamerRequestHandler(BaseHTTPRequestHandler):
                     return self._proxy("GET" if method == "GET" else "HEAD", path[5:], query, b"")
                 return self._static(path)
             else:
+                if path.startswith("/api/local-music/file/"):
+                    role = path[len("/api/local-music/file/"):]
+                    if method in ("PUT", "POST"):
+                        return self._local_music_upload(role)
+                    if method == "DELETE":
+                        return self._local_music_delete(role)
+                    return self._send_json(405, {"success": False, "error": "不支持的请求方法"})
                 body = self._read_body()
                 if path == "/api/logout":
                     self._local_logout()
