@@ -422,7 +422,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
 
 版本号唯一来源为 `src/easyclass_sdk/__init__.py` 的 `__version__`，`build.py` 读取后通过 `/DMyAppVersion=<版本>` 注入 `installer.iss`。
 
-安装脚本要点：仅简体中文界面；可选创建桌面快捷方式；卸载时先用 `taskkill /T /F` 结束各核心与应用进程；安装目录与卸载注册信息位于当前用户下（`PrivilegesRequired=lowest`、`x64compatible`）。
+安装脚本要点：仅简体中文界面；可选创建桌面快捷方式；卸载时先用 `taskkill /T /F` 结束各核心进程、应用进程与应用后端进程（含 `EasyClassPackageManager.exe`、`RandamerBackend.exe`），随后通过 `[UninstallDelete]`（`Type: filesandordirs; Name: "{app}"`）抹除整个安装目录（包括用户后续安装的 `apps\*` 与运行时产物）；安装目录与卸载注册信息位于当前用户下（`PrivilegesRequired=lowest`、`x64compatible`）。用户数据目录 `%LOCALAPPDATA%\EasyClassDesktop` 不随卸载删除。
 
 ### 持续集成（GitHub Actions）
 

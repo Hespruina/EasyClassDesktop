@@ -46,6 +46,8 @@ Name: "{app}\apps"
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\install\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; 卸载清理见文末 [UninstallRun] 与 [UninstallDelete]（结束全部核心/应用/后端进程后抹除整个 {app} 目录）
+
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\EasyClassLauncher\resources\logo.ico"; Comment: "EasyClass 课易桌面应用中心"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\EasyClassLauncher\resources\logo.ico"; Comment: "EasyClass 课易桌面应用中心"; Tasks: desktopicon
@@ -55,13 +57,19 @@ Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: no
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassLauncher.exe /T"; Flags: runhidden; RunOnceId: "KillLauncher"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassPackageManager.exe /T"; Flags: runhidden; RunOnceId: "KillPackageManager"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassWebview.exe /T"; Flags: runhidden; RunOnceId: "KillWebview"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassWidgets.exe /T"; Flags: runhidden; RunOnceId: "KillWidgets"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyCore.exe /T"; Flags: runhidden; RunOnceId: "KillCore"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM Randamer.exe /T"; Flags: runhidden; RunOnceId: "KillRandamer"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM RandamerBackend.exe /T"; Flags: runhidden; RunOnceId: "KillRandamerBackend"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyCounter.exe /T"; Flags: runhidden; RunOnceId: "KillEasyCounter"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyTasks.exe /T"; Flags: runhidden; RunOnceId: "KillEasyTasks"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasySeats.exe /T"; Flags: runhidden; RunOnceId: "KillEasySeats"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyScore.exe /T"; Flags: runhidden; RunOnceId: "KillEasyScore"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyTextCounter.exe /T"; Flags: runhidden; RunOnceId: "KillEasyTextCounter"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM FloDot.exe /T"; Flags: runhidden; RunOnceId: "KillFloDot"
+
+[UninstallDelete]
+; 卸载时抹除整个安装目录：包含用户后续安装的 apps\*、运行时产物与其它 Inno 未登记文件
+Type: filesandordirs; Name: "{app}"
