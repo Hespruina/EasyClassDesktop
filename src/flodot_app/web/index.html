@@ -101,6 +101,16 @@
               <div class="field-error" hidden></div>
             </div>
 
+            <div class="field" data-error-path="ball.content_color">
+              <label class="field-label" for="ballContentColorHex">悬浮球内部图案颜色</label>
+              <div class="inline-ctl">
+                <input type="color" id="ballContentColorPicker" value="#ffffff" aria-label="悬浮球内部图案颜色取色器">
+                <input type="text" id="ballContentColorHex" maxlength="9" spellcheck="false" placeholder="#FFFFFF" value="#FFFFFF">
+              </div>
+              <div class="field-hint">悬浮球内圆环、圆点等图案元素的颜色，支持 #RRGGBB 或 #RRGGBBAA，默认 #FFFFFF；使用浅色背景图时可改为深色</div>
+              <div class="field-error" hidden></div>
+            </div>
+
             <div class="field" data-error-path="background.opacity">
               <label class="field-label" for="bgOpacityNum">背景不透明度</label>
               <div class="inline-ctl">

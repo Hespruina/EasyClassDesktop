@@ -1240,6 +1240,9 @@
     if (els.menuHeightNum) els.menuHeightNum.value = String(menu.height);
     if (els.bgColorHex) els.bgColorHex.value = typeof bg.color === 'string' ? bg.color : '';
     if (els.bgColorPicker) els.bgColorPicker.value = U.pickerHex(bg.color, '#1e90ff');
+    const contentColor = typeof ball.content_color === 'string' ? ball.content_color : '#FFFFFF';
+    if (els.ballContentColorHex) els.ballContentColorHex.value = contentColor;
+    if (els.ballContentColorPicker) els.ballContentColorPicker.value = U.pickerHex(contentColor, '#ffffff');
     const pct = Math.round((Number(bg.opacity) || 0) * 100);
     if (els.bgOpacityRange) els.bgOpacityRange.value = String(pct);
     if (els.bgOpacityNum) els.bgOpacityNum.value = String(pct);
@@ -1383,6 +1386,45 @@
         FD.store.touch('appearance-color');
         FD.bgEditor.refresh();
       }
+    });
+
+    // 悬浮球内部图案颜色
+    els.ballContentColorPicker.addEventListener('input', function () {
+      const hex = String(els.ballContentColorPicker.value || '').toUpperCase();
+      if (!U.isHexColor(hex)) return;
+      draft().ball.content_color = hex;
+      els.ballContentColorHex.value = hex;
+      unmarkField(els.ballContentColorHex.closest('.field'));
+      FD.store.clearError('ball.content_color');
+      FD.store.touch('appearance-content-color');
+    });
+    els.ballContentColorHex.addEventListener('input', function () {
+      const raw = els.ballContentColorHex.value.trim();
+      const field = els.ballContentColorHex.closest('.field');
+      draft().ball.content_color = raw;
+      if (U.isHexColor(raw)) {
+        unmarkField(field);
+        FD.store.clearError('ball.content_color');
+        els.ballContentColorPicker.value = U.pickerHex(raw, '#ffffff');
+      } else {
+        markField(field, '格式： #RRGGBB 或 #RRGGBBAA');
+      }
+      FD.store.touch('appearance-content-color');
+    });
+    els.ballContentColorHex.addEventListener('change', function () {
+      const raw = els.ballContentColorHex.value.trim();
+      const field = els.ballContentColorHex.closest('.field');
+      if (!U.isHexColor(raw)) {
+        markField(field, '格式： #RRGGBB 或 #RRGGBBAA');
+        return;
+      }
+      const up = raw.toUpperCase();
+      els.ballContentColorHex.value = up;
+      draft().ball.content_color = up;
+      els.ballContentColorPicker.value = U.pickerHex(up, '#ffffff');
+      unmarkField(field);
+      FD.store.clearError('ball.content_color');
+      FD.store.touch('appearance-content-color');
     });
 
     // 背景不透明度
@@ -1808,6 +1850,8 @@
     els.menuHeightNum = $('menuHeightNum');
     els.bgColorPicker = $('bgColorPicker');
     els.bgColorHex = $('bgColorHex');
+    els.ballContentColorPicker = $('ballContentColorPicker');
+    els.ballContentColorHex = $('ballContentColorHex');
     els.bgOpacityRange = $('bgOpacityRange');
     els.bgOpacityNum = $('bgOpacityNum');
     // 按钮

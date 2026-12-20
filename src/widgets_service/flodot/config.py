@@ -98,7 +98,10 @@ def default_config() -> dict:
     return {
         "schema": SCHEMA,
         "enabled": True,
-        "ball": {"diameter": 80, "x": 0, "y": 0, "snapped": True, "snap_side": "right"},
+        "ball": {
+            "diameter": 80, "x": 0, "y": 0, "snapped": True, "snap_side": "right",
+            "content_color": "#FFFFFF",
+        },
         "background": {
             "color": "#1E90FF",
             "opacity": 0.85,
@@ -268,6 +271,7 @@ def merge_config_defaults(draft) -> dict:
             "y": ball.get("y", 0),
             "snapped": ball.get("snapped", True),
             "snap_side": ball.get("snap_side", "right"),
+            "content_color": ball.get("content_color", "#FFFFFF"),
         },
         "background": {
             "color": background.get("color", "#1E90FF"),
@@ -455,6 +459,8 @@ def validate_config(cfg: dict) -> list:
         err("ball.snapped", "snapped 必须为布尔值")
     if ball.get("snap_side") not in (None, "left", "right"):
         err("ball.snap_side", "snap_side 必须为 left、right 或 null")
+    if not _is_hex_color(ball.get("content_color")):
+        err("ball.content_color", "悬浮球内部图案颜色格式无效，应为 #RRGGBB 或 #RRGGBBAA")
 
     bg = _dict(cfg.get("background"))
     if not _is_hex_color(bg.get("color")):
@@ -727,6 +733,7 @@ def clean_config(cfg: dict) -> dict:
             "y": _as_int(ball.get("y"), 0),
             "snapped": bool(ball.get("snapped", True)),
             "snap_side": snap_side if snap_side in ("left", "right") else None,
+            "content_color": _clean_str(ball.get("content_color"), "#FFFFFF").strip() or "#FFFFFF",
         },
         "background": {
             "color": _clean_str(bg.get("color"), "#1E90FF").strip() or "#1E90FF",

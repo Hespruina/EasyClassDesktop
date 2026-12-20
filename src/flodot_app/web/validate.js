@@ -68,6 +68,7 @@
     /* ---- 悬浮球 / 菜单 ---- */
     const ball = draft.ball || {};
     if (!isInt(ball.diameter) || ball.diameter < 48 || ball.diameter > 120) add('ball.diameter', '球直径需为 48–120 的整数');
+    if (!hex(ball.content_color)) add('ball.content_color', '悬浮球内部图案颜色需为 #RRGGBB 或 #RRGGBBAA 格式');
     const menu = draft.menu || {};
     if (!isInt(menu.width) || menu.width < 120 || menu.width > 480) add('menu.width', '菜单宽度需为 120–480 的整数');
     if (!isInt(menu.height) || menu.height < 48 || menu.height > 480) add('menu.height', '菜单高度需为 48–480 的整数');

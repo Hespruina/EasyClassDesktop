@@ -70,6 +70,7 @@ class FloDotOverlay(QWidget):
         self._max_radius = 40.0
         self._bg_color = "#1E90FF"
         self._bg_opacity = 0.85
+        self._content_color = "#FFFFFF"
         self._bg_image = None
         self._states = {}
         self._menu_w = 180
@@ -205,6 +206,7 @@ class FloDotOverlay(QWidget):
         self._diameter = max(1, int(ball.get("diameter", 80)))
         self._max_radius = self._diameter / 2.0
         self._bg_color = str(bg.get("color") or "#1E90FF")
+        self._content_color = str(ball.get("content_color") or "#FFFFFF")
         try:
             self._bg_opacity = max(0.0, min(1.0, float(bg.get("opacity", 0.85))))
         except Exception:
@@ -589,12 +591,20 @@ class FloDotOverlay(QWidget):
             icon_size,
             icon_size,
         )
-        painter.setPen(QPen(QColor(255, 255, 255, 200), 2))
+        # 悬浮球内部图案颜色可配置（默认白色）；浅色背景图下可改为深色以保证可读性
+        base = parse_color(self._content_color, 1.0)
+        ring_color = QColor(base)
+        ring_color.setAlpha(int(round(base.alpha() * 200 / 255)))
+        inner_color = QColor(base)
+        inner_color.setAlpha(int(round(base.alpha() * 150 / 255)))
+        dot_color = QColor(base)
+        dot_color.setAlpha(int(round(base.alpha() * 200 / 255)))
+        painter.setPen(QPen(ring_color, 2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(icon_rect)
-        painter.setPen(QPen(QColor(255, 255, 255, 150), 1))
+        painter.setPen(QPen(inner_color, 1))
         dot_rect = QRect(int(icon_cx - 3), center.y() - 3, 6, 6)
-        painter.setBrush(QBrush(QColor(255, 255, 255, 200)))
+        painter.setBrush(QBrush(dot_color))
         painter.drawEllipse(dot_rect)
 
     # ---------- 菜单位置网格与菜单绘制 ----------
