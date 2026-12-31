@@ -187,6 +187,9 @@ jobs:
           - app: EasyTextCounter
             entry: EasyTextCounter.py
             module: tool_app
+          - app: EasyClassUpdater
+            entry: EasyClassUpdater.py
+            module: updater
     defaults:
       run:
         shell: pwsh
@@ -430,7 +433,8 @@ jobs:
             "EasyTasks",
             "EasySeats",
             "EasyScore",
-            "EasyTextCounter"
+            "EasyTextCounter",
+            "EasyClassUpdater"
           )
           foreach ($app in $apps) {
             $src = Join-Path "_artifacts" "$app-dist"
