@@ -76,9 +76,8 @@ def main() -> int:
     state.cloud_link = CloudLink(state)
     state.cloud_link.start()
 
-    # 常驻易点名云端遥控 WS 中继：提前获取并缓存遥控码，供 Randamer 页面直接复用
+    # 易点名云端遥控 WS 中继按需启动：仅当 Randamer 页面接入本地 relay-ws 时才连接云端并取码
     state.randamer_relay = RandamerRelay()
-    state.randamer_relay.start()
 
     while not stop_evt.wait(0.5):
         pass

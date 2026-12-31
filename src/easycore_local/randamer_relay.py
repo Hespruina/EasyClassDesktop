@@ -1,8 +1,9 @@
-"""本地 EasyCore 常驻的易点名云端遥控 WS 中继。
+"""本地 EasyCore 驻留的易点名云端遥控 WS 中继。
 
-本地 EasyCore 进程启动后即维护一条到云端 `/api/randamer/ws` 的长连接，
-提前申请并缓存遥控码；Randamer 页面只连接本机中继，不再每次从 WebView
-新建云端 WS，因此获取遥控码与重连都接近即时。
+只有本地 Randamer 页面接入（`/api/randamer/relay-ws` 有订阅者）时，中继才
+连接云端 `/api/randamer/ws` 并申请遥控码；最后一个订阅者离开后经过空闲宽限
+即断开云端连接并释放遥控码。Randamer 未启动/未安装时不会向云端申请任何 code，
+也不会占用云端长连接。
 """
 import json
 import logging
@@ -18,6 +19,9 @@ log = logging.getLogger("easycore_local.randamer_relay")
 
 CONNECT_TIMEOUT = 8.0
 RECV_TIMEOUT = 1.0
+# 最后一个本地订阅者断开后，保留云端连接与遥控码的空闲宽限（秒），
+# 用于覆盖页面刷新/短暂重连；超时即断开云端并释放 code。
+IDLE_GRACE = 20.0
 
 
 class Subscriber:
@@ -56,19 +60,23 @@ class RandamerRelay:
         self._ws = None
         self._connected = False
         self._connected_evt = threading.Event()
+        self._wake = threading.Event()
         self._thread = None
+        self._idle_since = None
         self.code = None
 
     # ---------- 生命周期 ----------
     def start(self):
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="randamer-relay", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="randamer-relay", daemon=True)
+            self._thread.start()
 
     def stop(self):
         self._stop.set()
+        self._wake.set()
         self._connected_evt.set()
         self._close_ws()
         self._close_subscribers()
@@ -89,9 +97,26 @@ class RandamerRelay:
         prefix = parts.path.rstrip("/")
         return f"{scheme}://{parts.netloc}{prefix}/api/randamer/ws"
 
+    def _has_subscribers(self):
+        with self._lock:
+            return bool(self._subs)
+
+    def _idle_expired(self):
+        with self._lock:
+            if self._subs:
+                return False
+            since = self._idle_since
+        return since is not None and (time.time() - since) >= IDLE_GRACE
+
     def _run(self):
         backoff = 0.5
         while not self._stop.is_set():
+            # 没有本地 Randamer 页面订阅时，不连接云端、不申请遥控码
+            if not self._has_subscribers():
+                self._wake.wait(0.5)
+                self._wake.clear()
+                backoff = 0.5
+                continue
             ws = None
             try:
                 bases = cloud.ordered_bases()
@@ -119,6 +144,9 @@ class RandamerRelay:
                     break
                 if ws is None:
                     raise last_exc or RuntimeError("云端长连接未建立")
+                if not self._has_subscribers():
+                    # 连接期间页面已关闭：不申请遥控码
+                    break
                 with self._lock:
                     self._ws = ws
                 self.code = None
@@ -128,6 +156,9 @@ class RandamerRelay:
                 log.info("易点名云端遥控中继已连接")
                 self._send_cloud_raw(json.dumps({"type": "get_code"}, ensure_ascii=False))
                 while not self._stop.is_set():
+                    if self._idle_expired():
+                        log.info("易点名中继空闲，断开云端连接并释放遥控码")
+                        break
                     try:
                         raw = ws.recv(timeout=RECV_TIMEOUT)
                     except TimeoutError:
@@ -209,13 +240,18 @@ class RandamerRelay:
                 self.remove_subscriber(sub)
 
     def add_subscriber(self, ws):
-        if not self._connected:
-            self._connected_evt.wait(2.5)
-        if not self._connected:
-            return None
+        # 先把订阅者登记为“需求”，再按需拉起中继线程，避免线程在订阅者
+        # 登记前看到空订阅而一直不连接云端。
         sub = Subscriber(ws)
         with self._lock:
             self._subs[id(sub)] = sub
+            self._idle_since = None
+        self.start()
+        self._wake.set()
+        self._connected_evt.wait(2.5)
+        if not self._connected:
+            self.remove_subscriber(sub)
+            return None
         return sub
 
     def remove_subscriber(self, sub):
@@ -223,12 +259,15 @@ class RandamerRelay:
             return
         with self._lock:
             self._subs.pop(id(sub), None)
+            if not self._subs and self._idle_since is None:
+                self._idle_since = time.time()
         sub.alive = False
 
     def _close_subscribers(self):
         with self._lock:
             subs = list(self._subs.values())
             self._subs.clear()
+            self._idle_since = None
         for sub in subs:
             sub.close()
 
@@ -251,8 +290,10 @@ class RandamerRelay:
         if mtype == "ping":
             sub.send(json.dumps({"type": "pong", "ts": data.get("ts")}, ensure_ascii=False))
             return
-        if self.code and mtype == "get_code":
-            sub.send(json.dumps({"type": "set_code", "code": self.code}, ensure_ascii=False))
+        if mtype == "get_code":
+            if self.code:
+                sub.send(json.dumps({"type": "set_code", "code": self.code}, ensure_ascii=False))
+            # 尚无缓存码时忽略：中继连上云端时已发 get_code，拿到 set_code 会广播给订阅者
             return
         if self.code and mtype == "reconnect":
             sub.send(json.dumps({"type": "reconnect_success", "code": self.code}, ensure_ascii=False))
