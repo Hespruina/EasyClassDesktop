@@ -435,7 +435,13 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
    - 恢复 clcache 中间产物缓存（`restore-keys` 跨提交复用）；未命中时执行 `python packaging/build.py --only <App> --skip-installer`；
    - 上传 `<App>-dist` artifact（保留 1 天）。
 2. **assemble**：下载全部 dist artifact → 执行 `python packaging/build.py --skip-build` 组装安装目录、生成应用包并调用 Inno Setup → 将 `dist/packages` 压缩为 `packages.zip` → 上传安装程序与 `packages.zip` artifact（保留 14 天）。
-3. **release（仅手动触发）**：读取 `__version__` 作为标签 `v<version>`，创建或更新 GitHub Release，上传 `EasyClassDesktop-Setup-<version>.exe` 与 `packages.zip`。`workflow_dispatch` 构建会开启 LTO（`NUITKA_LTO=yes`），`push` 构建关闭 LTO 以加快链接，两者缓存互不串用。
+3. **release（发布模式：手动触发，或默认分支 `__version__` 变化）**：读取 `__version__` 作为标签 `v<version>`，创建或更新 GitHub Release，仅上传 `EasyClassDesktop-Setup-<version>.exe`（子包不再作为 Release 资产上传，既有 Release 中的旧资产不做处理）。
+4. **publish-webdav（WebDAV 分发，非强制，与 `release` 并行）**：`needs: [meta, assemble]`，job 级 `continue-on-error`，失败不拖垮整体运行。
+   - 触发：发布模式，或默认分支上任一子包清单（`tools/*/ec-package.json`，排除 `builtin: true` 的 FloDot）的 `version` 相对 push 前发生变化；
+   - 上传：发布模式上传安装包至 `<base>/EasyClassDesktop-Setup-<version>.exe` 与全部子包目录；仅子包变化时只上传变化的子包目录，不发布 Release；远程布局为 `<base>/<包ID>/{package.zip, metadata.json, logo.png}`；
+   - 脚本 `packaging/publish_webdav.sh`（bash + curl）：MKCOL 目标目录（405 视为已存在），每文件最多 8 次尝试，指数退避封顶 60s 加 0–2s 抖动，PUT 接受 200/201/204 后 HEAD 校验 `Content-Length`，单文件失败不中断其余上传，末尾汇总失败并 exit 1；
+   - 凭据通过仓库 Secrets 提供：`EASYCLASS_WEBDAV_INSTALLER_USER` / `EASYCLASS_WEBDAV_INSTALLER_PASSWORD`（安装包账号）、`EASYCLASS_WEBDAV_PACKAGES_USER` / `EASYCLASS_WEBDAV_PACKAGES_PASSWORD`（子包账号）；地址默认 `https://drive.zhrhello.top/dav`；
+   - LTO：发布模式或任一子包版本变化时 `NUITKA_LTO=yes`（`meta` 输出 `lto`），普通 push 为 `no`，两种缓存互不串用。
 
 ---
 

@@ -2,7 +2,9 @@ name: Build Installer
 
 on:
   # push 自动构建：默认分支上检测到版本号（src/easyclass_sdk/__init__.py 的 __version__）
-  # 相对 push 前发生变化时，与手动触发效果一致——开启 LTO 优化并发布 GitHub Release。
+  # 相对 push 前发生变化时，与手动触发效果一致——开启 LTO 优化并发布 GitHub Release、
+  # 将安装包与全部子包推送至 WebDAV；仅子包清单（tools/*/ec-package.json）版本变化时，
+  # 开启 LTO 并仅将变化的子包推送至 WebDAV（不发布 GitHub Release）。
   push:
   workflow_dispatch:
 
@@ -23,6 +25,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       release: ${{ steps.version.outputs.release }}
+      packages_changed: ${{ steps.packages.outputs.changed }}
+      lto: ${{ steps.packages.outputs.lto }}
     steps:
       - name: Checkout EasyClassDesktop
         uses: actions/checkout@v4
@@ -66,14 +70,79 @@ jobs:
           fi
           echo "release=${release}" >> "$GITHUB_OUTPUT"
 
+      - name: Detect subpackage version changes
+        id: packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          changed=""
+          event="${{ github.event_name }}"
+          default_branch="${{ github.event.repository.default_branch }}"
+          # 子包版本变化仅在默认分支 push 时检测；workflow_dispatch 走 release 模式（推送全部子包）。
+          if [ "$event" != "workflow_dispatch" ] && [ "${{ github.ref }}" = "refs/heads/${default_branch}" ]; then
+            before="${{ github.event.before }}"
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] \
+              && git -C EasyClassDesktop cat-file -e "${before}^{commit}" 2>/dev/null; then
+              changed="$(python3 - "$before" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          repo = Path("EasyClassDesktop")
+          before = sys.argv[1]
+          changed = []
+          # 遍历全部子包清单（排除 builtin:true，如 FloDot 随安装包内置），对比 before 与 HEAD 的 version。
+          for manifest_path in sorted(repo.glob("tools/*/ec-package.json")):
+              try:
+                  manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+              except Exception:
+                  continue
+              if manifest.get("builtin"):
+                  continue
+              pkg_id = str(manifest.get("id") or "").strip()
+              version = str(manifest.get("version") or "").strip()
+              if not pkg_id or not version:
+                  continue
+              rel = manifest_path.relative_to(repo).as_posix()
+              old = subprocess.run(
+                  ["git", "-C", str(repo), "show", f"{before}:{rel}"],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              )
+              if old.returncode != 0:
+                  # 清单在 before 中不存在：视为新增子包
+                  changed.append(pkg_id)
+                  continue
+              try:
+                  old_version = str(json.loads(old.stdout.lstrip("\ufeff")).get("version") or "").strip()
+              except Exception:
+                  old_version = ""
+              if old_version != version:
+                  changed.append(pkg_id)
+          sys.stdout.write(",".join(changed))
+          PY
+          )"
+            fi
+          fi
+          echo "子包版本变化: ${changed:-无}"
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.version.outputs.release }}" = "true" ] || [ -n "$changed" ]; then
+            echo "lto=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "lto=no" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.app }}
     needs: meta
     runs-on: windows-latest
     env:
-      # 手动触发，或 push 检测到版本号变更时开启 LTO（产物更小）并与手动发布同等处理；
+      # 手动触发、顶层版本号变化或任一子包版本变化时开启 LTO（产物更小）；
       # 普通 push 关 LTO（链接快）。该值进入下方 source hash，确保两种模式的产物缓存互不串用。
-      NUITKA_LTO: ${{ needs.meta.outputs.release == 'true' && 'yes' || 'no' }}
+      NUITKA_LTO: ${{ needs.meta.outputs.lto }}
     strategy:
       fail-fast: false
       max-parallel: 6
@@ -434,12 +503,6 @@ jobs:
           name: EasyClassDesktop-Setup-${{ github.sha }}
           path: release-assets
 
-      - name: Download packages artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: packages-${{ github.sha }}
-          path: release-assets
-
       - name: Publish GitHub Release
         working-directory: EasyClassDesktop
         shell: bash
@@ -455,22 +518,74 @@ jobs:
           tag="v${version}"
           title="EasyClass课易 ${tag}"
           installer="../release-assets/EasyClassDesktop-Setup-${version}.exe"
-          packages="../release-assets/packages.zip"
-          for asset in "$installer" "$packages"; do
-            if [ ! -f "$asset" ]; then
-              echo "缺少发布产物: $asset" >&2
-              ls -la ../release-assets >&2 || true
-              exit 1
-            fi
-          done
+          if [ ! -f "$installer" ]; then
+            echo "缺少发布产物: $installer" >&2
+            ls -la ../release-assets >&2 || true
+            exit 1
+          fi
           echo "发布 ${tag}（commit ${GITHUB_SHA}）"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$installer" "$packages" --clobber
+            gh release upload "$tag" "$installer" --clobber
           else
-            gh release create "$tag" "$installer" "$packages" \
+            gh release create "$tag" "$installer" \
               --target "$GITHUB_SHA" \
               --title "$title" \
               --generate-notes \
               --latest
           fi
           gh release view "$tag"
+
+  publish-webdav:
+    name: Publish artifacts to WebDAV
+    runs-on: ubuntu-latest
+    needs: [meta, assemble]
+    # release 模式（顶层版本变化 / 手动触发）或仅子包版本变化时推送；失败不拖垮整体运行。
+    if: needs.meta.outputs.release == 'true' || needs.meta.outputs.packages_changed != ''
+    continue-on-error: true
+
+    steps:
+      - name: Checkout EasyClassDesktop
+        uses: actions/checkout@v4
+        with:
+          path: EasyClassDesktop
+
+      - name: Download installer artifact
+        if: needs.meta.outputs.release == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: EasyClassDesktop-Setup-${{ github.sha }}
+          path: release-assets
+
+      - name: Download packages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ github.sha }}
+          path: webdav-packages
+
+      - name: Extract packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p webdav-packages/extracted
+          unzip -q webdav-packages/packages.zip -d webdav-packages/extracted
+          find webdav-packages/extracted -mindepth 1 -maxdepth 2 | sort
+
+      - name: Upload artifacts to WebDAV
+        shell: bash
+        env:
+          RELEASE_MODE: ${{ needs.meta.outputs.release }}
+          APP_VERSION: ${{ needs.meta.outputs.version }}
+          PACKAGES_CHANGED: ${{ needs.meta.outputs.packages_changed }}
+          EASYCLASS_WEBDAV_INSTALLER_USER: ${{ secrets.EASYCLASS_WEBDAV_INSTALLER_USER }}
+          EASYCLASS_WEBDAV_INSTALLER_PASSWORD: ${{ secrets.EASYCLASS_WEBDAV_INSTALLER_PASSWORD }}
+          EASYCLASS_WEBDAV_PACKAGES_USER: ${{ secrets.EASYCLASS_WEBDAV_PACKAGES_USER }}
+          EASYCLASS_WEBDAV_PACKAGES_PASSWORD: ${{ secrets.EASYCLASS_WEBDAV_PACKAGES_PASSWORD }}
+        run: |
+          set -euo pipefail
+          args=(--packages-dir webdav-packages/extracted)
+          if [ "$RELEASE_MODE" = "true" ]; then
+            args+=(--installer "release-assets/EasyClassDesktop-Setup-${APP_VERSION}.exe")
+          else
+            args+=(--only-ids "$PACKAGES_CHANGED")
+          fi
+          bash EasyClassDesktop/packaging/publish_webdav.sh "${args[@]}"
