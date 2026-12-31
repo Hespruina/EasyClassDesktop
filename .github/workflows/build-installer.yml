@@ -589,3 +589,19 @@ jobs:
             args+=(--only-ids "$PACKAGES_CHANGED")
           fi
           bash EasyClassDesktop/packaging/publish_webdav.sh "${args[@]}"
+
+      - name: Push packages to EasyCore
+        # 与 WebDAV 推送相互独立：即使 WebDAV 步骤失败也照常尝试，失败同样不拖垮整体运行
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RELEASE_MODE: ${{ needs.meta.outputs.release }}
+          PACKAGES_CHANGED: ${{ needs.meta.outputs.packages_changed }}
+          EASYCLASS_CI_UPDATE_KEY: ${{ secrets.EASYCLASS_CI_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          args=(--packages-dir webdav-packages/extracted)
+          if [ "$RELEASE_MODE" != "true" ]; then
+            args+=(--only-ids "$PACKAGES_CHANGED")
+          fi
+          bash EasyClassDesktop/packaging/publish_easycore.sh "${args[@]}"

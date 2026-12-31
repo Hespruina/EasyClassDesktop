@@ -443,6 +443,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
    - 上传：发布模式上传安装包至 `<base>/EasyClassDesktop-Setup-<version>.exe` 与全部子包目录；仅子包变化时只上传变化的子包目录，不发布 Release；远程布局为 `<base>/<包ID>/{package.zip, metadata.json, logo.png}`；
    - 脚本 `packaging/publish_webdav.sh`（bash + curl）：请求带自定义 UA `EasyClassDesktop-CI/1.0`（可用 `EASYCLASS_WEBDAV_USER_AGENT` 覆盖），便于服务端/WAF 按 UA 放行 CI；MKCOL 目标目录（405 视为已存在），每文件最多 8 次尝试，指数退避封顶 60s 加 0–2s 抖动，仅对 `000/408/423/425/429/5xx` 重试，`401/403/404` 等显式 4xx 立即失败（首次失败输出响应头与响应体前 400 字符便于定位）；PUT 接受 200/201/204 后 HEAD 校验 `Content-Length`，单文件失败不中断其余上传，末尾汇总失败并 exit 1；
    - 凭据通过仓库 Secrets 提供：`EASYCLASS_WEBDAV_INSTALLER_USER` / `EASYCLASS_WEBDAV_INSTALLER_PASSWORD`（安装包账号）、`EASYCLASS_WEBDAV_PACKAGES_USER` / `EASYCLASS_WEBDAV_PACKAGES_PASSWORD`（子包账号）；地址默认 `https://drive.zhrhello.top/dav`；
+   - 同一 job 末尾执行 `Push packages to EasyCore` 步骤（`if: !cancelled()`，与 WebDAV 相互独立）：脚本 `packaging/publish_easycore.sh` 把同一批子包以 multipart 形式 `POST https://easyclass.zhrhello.top/easycore/api/ci/update_packages`（请求头 `X-CI-Key`），由 EasyCore 校验后原子落盘到 `packages/<包ID>/`，即时成为云端下载源；仅子包变化时同样只推送变化的子包；密钥来自仓库 Secret `EASYCLASS_CI_UPDATE_KEY`，须与 EasyCore `config.yml` 的 `ci.update_packages_key` 一致（该值由 EasyCore 首次启动时自动生成 128 字符随机串并写回 config.yml）；
    - LTO：发布模式或任一子包版本变化时 `NUITKA_LTO=yes`（`meta` 输出 `lto`），普通 push 为 `no`，两种缓存互不串用。
 
 ---
