@@ -441,7 +441,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
 4. **publish-webdav（WebDAV 分发，非强制，与 `release` 并行）**：`needs: [meta, assemble]`，job 级 `continue-on-error`，失败不拖垮整体运行。
    - 触发：发布模式，或默认分支上任一子包清单（`tools/*/ec-package.json`，排除 `builtin: true` 的 FloDot）的 `version` 相对 push 前发生变化；
    - 上传：发布模式上传安装包至 `<base>/EasyClassDesktop-Setup-<version>.exe` 与全部子包目录；仅子包变化时只上传变化的子包目录，不发布 Release；远程布局为 `<base>/<包ID>/{package.zip, metadata.json, logo.png}`；
-   - 脚本 `packaging/publish_webdav.sh`（bash + curl）：MKCOL 目标目录（405 视为已存在），每文件最多 8 次尝试，指数退避封顶 60s 加 0–2s 抖动，PUT 接受 200/201/204 后 HEAD 校验 `Content-Length`，单文件失败不中断其余上传，末尾汇总失败并 exit 1；
+   - 脚本 `packaging/publish_webdav.sh`（bash + curl）：请求带自定义 UA `EasyClassDesktop-CI/1.0`（可用 `EASYCLASS_WEBDAV_USER_AGENT` 覆盖），便于服务端/WAF 按 UA 放行 CI；MKCOL 目标目录（405 视为已存在），每文件最多 8 次尝试，指数退避封顶 60s 加 0–2s 抖动，仅对 `000/408/423/425/429/5xx` 重试，`401/403/404` 等显式 4xx 立即失败（首次失败输出响应头与响应体前 400 字符便于定位）；PUT 接受 200/201/204 后 HEAD 校验 `Content-Length`，单文件失败不中断其余上传，末尾汇总失败并 exit 1；
    - 凭据通过仓库 Secrets 提供：`EASYCLASS_WEBDAV_INSTALLER_USER` / `EASYCLASS_WEBDAV_INSTALLER_PASSWORD`（安装包账号）、`EASYCLASS_WEBDAV_PACKAGES_USER` / `EASYCLASS_WEBDAV_PACKAGES_PASSWORD`（子包账号）；地址默认 `https://drive.zhrhello.top/dav`；
    - LTO：发布模式或任一子包版本变化时 `NUITKA_LTO=yes`（`meta` 输出 `lto`），普通 push 为 `no`，两种缓存互不串用。
 
