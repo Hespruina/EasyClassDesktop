@@ -2,8 +2,10 @@
 
 职责：
 - 常驻连接云端 `/api/desktop/ws`，每 20s 发送应用层心跳并接收云端用户信息（同步登录态）；
-- 把工具的云端 API 请求经长连接代发到云端执行（云名单等低延迟传输）；
-- 断线自动重连；会话变更（云端登录/登出）后立即用新会话重连。
+- 结构化 RPC：云名单 / 前缀等业务经专用消息类型直取（新协议，device token 鉴权）；
+- 断线自动重连；云端凭证变化（登录/登出）后立即用新凭证重连。
+
+凭证优先级：device token（Authorization: Bearer）> 会话 Cookie（旧云端兼容）。
 """
 import base64
 import json
@@ -15,7 +17,7 @@ from urllib.parse import urlsplit
 
 from websockets.sync.client import connect as ws_connect
 
-from easyclass_sdk import cloud, paths
+from easyclass_sdk import __version__, cloud, paths
 
 log = logging.getLogger("easycore_local.cloud_link")
 
@@ -91,16 +93,33 @@ class CloudLink:
         cookie_name = self.state.get_setting("cloud_cookie_name") or "easycore_session"
         return f"{cookie_name}={session_id}"
 
-    def _ensure_session(self):
+    def _auth_headers(self):
+        """握手头：device token 优先（新协议），回退会话 Cookie（旧云端兼容）。
+
+        `X-Client-Version` 是新协议的强制标识：云端按它签发/校验桌面凭证，
+        也用于双轨期观察与最低版本门禁。
+        """
+        headers = {"X-Client-Version": __version__}
+        token = self.state.get_setting("cloud_device_token")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+            return headers
         cookie = self._cookie_header()
         if cookie:
-            return cookie
-        # 没有云端会话时先通过 HTTP 向云端领取游客会话
+            headers["Cookie"] = cookie
+            return headers
+        return None
+
+    def _ensure_auth(self):
+        headers = self._auth_headers()
+        if headers:
+            return headers
+        # 没有任何云端凭证时先通过 HTTP 向云端领取游客会话（旧云端兼容路径）
         try:
             self.state.get_user(force=True, use_link=False)
         except Exception:
             pass
-        return self._cookie_header()
+        return self._auth_headers()
 
     # ---------- 主循环 ----------
     def _run(self):
@@ -109,9 +128,9 @@ class CloudLink:
             self._reconnect_evt.clear()
             ws = None
             try:
-                cookie = self._ensure_session()
-                if not cookie:
-                    raise RuntimeError("尚未取得云端会话")
+                headers = self._ensure_auth()
+                if not headers:
+                    raise RuntimeError("尚未取得云端凭证")
                 last_exc = None
                 for base in cloud.ordered_bases():
                     if self._stop.is_set():
@@ -119,7 +138,7 @@ class CloudLink:
                     try:
                         ws = ws_connect(
                             self._ws_url(base),
-                            additional_headers={"Cookie": cookie},
+                            additional_headers=headers,
                             open_timeout=WS_CONNECT_TIMEOUT,
                             close_timeout=5,
                             ping_interval=20,
@@ -225,6 +244,16 @@ class CloudLink:
         if mtype == "user":
             self._resolve(msg.get("id"), {"user": msg.get("user")})
             return
+        if mtype == "rpc_result":
+            self.requests_via_ws += 1
+            self._resolve(
+                msg.get("id"),
+                {
+                    "status": int(msg.get("status") or 500),
+                    "body": msg.get("body") if isinstance(msg.get("body"), dict) else {},
+                },
+            )
+            return
         if mtype == "http_result":
             try:
                 body = base64.b64decode(msg.get("body_b64") or "")
@@ -314,6 +343,7 @@ class CloudLink:
         return None
 
     def request(self, method: str, path: str, query: str = "", headers=None, body: bytes = b"", timeout: float = CLOUD_TIMEOUT):
+        """旧协议 http 帧（仅兼容未升级的云端站；新云端在 token 模式下会拒绝）。"""
         payload = {
             "type": "http",
             "method": method.upper(),
@@ -323,6 +353,16 @@ class CloudLink:
             "body_b64": base64.b64encode(body or b"").decode("ascii"),
         }
         return self._call(payload, timeout=timeout)
+
+    def rpc(self, action: str, params=None, timeout: float = CLOUD_TIMEOUT):
+        """新协议结构化 RPC：返回 {"status": int, "body": dict}，失败抛异常。"""
+        result = self._call(
+            {"type": "rpc", "action": action, "params": params or {}},
+            timeout=timeout,
+        )
+        if not isinstance(result, dict):
+            raise ConnectionError("云端 RPC 响应格式错误")
+        return result
 
     def status(self) -> dict:
         return {

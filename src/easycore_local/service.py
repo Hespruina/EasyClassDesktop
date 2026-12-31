@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -335,6 +336,19 @@ class LocalCoreState:
             except Exception:
                 pass
 
+    def _store_device_token(self, data):
+        """云端响应携带 device token（新协议）时收下并清除会话 Cookie 残留。"""
+        try:
+            token = str((data or {}).get("device_token") or "")
+            if not token:
+                return False
+            self.set_setting("cloud_device_token", token)
+            self.delete_setting("cloud_session_id")
+            self.delete_setting("cloud_cookie_name")
+            return True
+        except Exception:
+            return False
+
     def _cloud_http_once(self, base: str, method: str, path: str, body: bytes, content_type: str,
                          timeout: float, with_session: bool):
         parsed = urlsplit(base)
@@ -343,13 +357,19 @@ class LocalCoreState:
         prefix = parsed.path.rstrip("/")
         target_path = path if path.startswith("/") else "/" + path
         target = prefix + target_path
-        headers = {"Accept": "application/json", "User-Agent": "EasyClassLocalCore/1.0"}
+        headers = {"Accept": "application/json", "User-Agent": "EasyClassLocalCore/1.0",
+                   "X-Client-Version": APP_VERSION}
         if content_type:
             headers["Content-Type"] = content_type
+        # 凭证优先级：device token（新协议）> 会话 Cookie（旧云端兼容）
         cookie_name = self.get_setting("cloud_cookie_name") or "easycore_session"
-        session_id = self.get_setting("cloud_session_id")
-        if with_session and session_id:
-            headers["Cookie"] = f"{cookie_name}={session_id}"
+        device_token = self.get_setting("cloud_device_token")
+        if device_token:
+            headers["Authorization"] = f"Bearer {device_token}"
+        else:
+            session_id = self.get_setting("cloud_session_id")
+            if with_session and session_id:
+                headers["Cookie"] = f"{cookie_name}={session_id}"
         conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         connect_timeout = min(float(timeout), CLOUD_CONNECT_TIMEOUT)
         conn = conn_cls(host, port, timeout=connect_timeout)
@@ -666,13 +686,20 @@ class LocalCoreState:
             # 码不存在/失效等业务错误时继续尝试备用站（可能由备用站签发）
         if status != 200 or not isinstance(data, dict) or not data.get("success"):
             raise ValueError(last_message or "云端授权失败")
-        session_id = str(data.get("session_id") or "")
-        cookie_name = str(data.get("cookie_name") or "easycore_session")
         user = data.get("user") if isinstance(data.get("user"), dict) else None
-        if not session_id or not user:
+        if self._store_device_token(data):
+            # 新协议：云端签发了专用 device token，本地不再持有任何会话 Cookie
+            pass
+        else:
+            # 旧云端兼容：仍是 session_id + cookie_name
+            session_id = str(data.get("session_id") or "")
+            cookie_name = str(data.get("cookie_name") or "easycore_session")
+            if not session_id or not user:
+                raise ValueError("云端授权响应不完整")
+            self.set_setting("cloud_cookie_name", cookie_name)
+            self.set_setting("cloud_session_id", session_id)
+        if not user:
             raise ValueError("云端授权响应不完整")
-        self.set_setting("cloud_cookie_name", cookie_name)
-        self.set_setting("cloud_session_id", session_id)
         self._save_user(user)
         self.delete_setting("cloud_login_state")
         self.delete_setting("cloud_login_state_at")
@@ -722,6 +749,8 @@ class LocalCoreState:
         if status != 200 or not isinstance(data, dict) or not data.get("success"):
             message = data.get("error") if isinstance(data, dict) else None
             raise ValueError(message or "用户名或密码错误")
+        # 新协议：云端已签发 device token，收下并清除 Cookie 残留
+        self._store_device_token(data)
         fallback = data.get("user") if isinstance(data.get("user"), dict) else None
         if fallback is not None:
             fallback = dict(fallback)
@@ -763,6 +792,8 @@ class LocalCoreState:
             return {"status": "pending", "expires_in": int(data.get("expires_in", 0) or 0)}
         if state_value != "approved":
             return {"status": "invalid"}
+        # 新协议：云端已签发 device token，收下并清除 Cookie 残留
+        self._store_device_token(data)
         fallback = data.get("user") if isinstance(data.get("user"), dict) else None
         user = self._adopt_cloud_session(fallback)
         log.info("云端设备授权登录成功：%s", user.get("username"))
@@ -773,6 +804,7 @@ class LocalCoreState:
             self._cloud_request("POST", "/api/logout", payload={}, timeout=CLOUD_TIMEOUT, with_session=True)
         except Exception as exc:  # noqa: BLE001
             log.warning("云端登出请求失败: %s", exc)
+        self.delete_setting("cloud_device_token")
         self.delete_setting("cloud_session_id")
         self.delete_setting("cloud_user_json")
         self.invalidate_user_cache()
@@ -794,21 +826,85 @@ class LocalCoreState:
         return {"cookie_name": cookie_name, "session_id": session_id, "user": self.get_user()}
 
     # ---------- 云端代发（WS 优先，HTTP 回退，超时 30s） ----------
+    # ---------- 云端结构化 RPC 映射 ----------
+    # 新协议：WS 上不再有 http 帧，固定的热点接口映射为专用 RPC 消息（云端直调
+    # service 层）；未映射的路径自动改走 Bearer HTTP 直连，云端新增能力不被卡死。
+    _RPC_FIXED_ACTIONS = {
+        ("GET", "/api/cloud-lists/list"): "cloud_lists.list",
+        ("GET", "/api/lists"): "lists.list",
+        ("GET", "/api/prefixes"): "prefixes.list",
+        ("GET", "/api/prefixes/default"): "prefixes.default",
+        ("POST", "/api/prefixes"): "prefixes.create",
+        ("POST", "/api/prefixes/block"): "prefixes.block",
+        ("POST", "/api/prefixes/unblock"): "prefixes.unblock",
+    }
+
+    def _parse_query_params(self, query: str) -> dict:
+        params = {}
+        for chunk in (query or "").split("&"):
+            if not chunk:
+                continue
+            name, _, value = chunk.partition("=")
+            try:
+                params[urllib.parse.unquote(name)] = urllib.parse.unquote(value)
+            except Exception:
+                params[name] = value
+        return params
+
+    def _rpc_for(self, method: str, path: str, query: str, body: bytes):
+        """把 (method, path, query, body) 映射为 RPC 调用；未映射返回 None。"""
+        clean = path.split("?", 1)[0].rstrip("/")
+        action = self._RPC_FIXED_ACTIONS.get((method, clean))
+        if action:
+            params = self._parse_query_params(query)
+            if method == "POST":
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except Exception:
+                    payload = {}
+                if isinstance(payload, dict):
+                    params.update(payload)
+            return {"action": action, "params": params}
+        # 动态形状：一次性 token 取名单（token 即凭证）
+        if method == "GET" and clean == "/api/cloud-lists/pick":
+            return {"action": "cloud_lists.pick",
+                    "params": self._parse_query_params(query)}
+        if method == "GET" and clean == "/api/cloud-lists/get_names":
+            return {"action": "cloud_lists.get_names",
+                    "params": self._parse_query_params(query)}
+        # 动态形状：删除单条前缀
+        if method == "DELETE" and clean.startswith("/api/prefixes/"):
+            tail = clean[len("/api/prefixes/"):].strip("/")
+            if tail.isdigit():
+                return {"action": "prefixes.delete",
+                        "params": {"prefix_id": int(tail)}}
+        return None
+
     def cloud_forward(self, method: str, path: str, query: str = "", headers=None, body: bytes = b"",
                       timeout: float = CLOUD_TIMEOUT):
         method = method.upper()
         timeout = float(timeout or CLOUD_TIMEOUT)
         link = self.cloud_link
-        # 易字数云端识别耗时可达 30s 以上：长连接代发会阻塞该连接的收发（心跳超时），
-        # 这类长耗时请求改走直连 HTTP 并延长读写超时。
+        # 易字数云端识别耗时可达 30s 以上：长连接会阻塞该连接的收发（心跳超时），
+        # 这类长耗时请求直接走 Bearer HTTP 并延长读写超时。
         long_running_text = path.rstrip("/") == "/api/text-counter/count" and timeout > 30.0
         if link is not None and link.connected and not long_running_text:
-            try:
-                return link.request(method, path, query, headers or {}, body or b"", timeout=timeout)
-            except TimeoutError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                log.warning("云端长连接代发失败，回退 HTTP：%s", exc)
+            rpc_call = self._rpc_for(method, path, query, body or b"")
+            if rpc_call is not None:
+                try:
+                    result = link.rpc(rpc_call["action"], rpc_call["params"], timeout=timeout)
+                    raw = json.dumps(result.get("body") or {}, ensure_ascii=False).encode("utf-8")
+                    return {
+                        "status": int(result.get("status") or 500),
+                        "headers": {"Content-Type": "application/json; charset=utf-8"},
+                        "body": raw,
+                    }
+                except TimeoutError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("云端 RPC 失败，回退 Bearer HTTP：%s", exc)
+            else:
+                log.debug("未映射 RPC 的云端路径，走 Bearer HTTP：%s %s", method, path)
         if link is not None:
             link.http_fallbacks += 1
         headers = headers or {}
