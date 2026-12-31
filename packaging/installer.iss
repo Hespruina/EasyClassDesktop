@@ -45,6 +45,9 @@ Name: "{app}\apps"
 [Files]
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\install\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; EasyClassUpdater：仅存在于安装程序内 —— 释放到临时目录（[Code] 里
+; ExtractTemporaryFile 调起），安装完成后随临时目录清理，不落地 {app}
+Source: "..\dist\updater\EasyClassUpdater.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 
 ; 卸载清理见文末 [UninstallRun] 与 [UninstallDelete]（结束全部核心/应用/后端进程后抹除整个 {app} 目录）
 
@@ -138,6 +141,137 @@ begin
   if not RegQueryStringValue(HKCU, AutostartRunKey, AutostartValueName, Value) then
     Exit;
   Result := CompareText(ExeFromCommand(Value), AutostartExePath()) = 0;
+end;
+
+// ==================== EasyClassUpdater：安装前数据自检 / 迁移 / 修复 ====================
+//
+// 释放文件之前运行：目录整理 + 损坏检测 + 链式迁移（0.0.6→0.0.7→…逐级进位）
+// 全部在 <数据根>_updating 副本上执行，成功后删原目录、副本改名 —— 原子替换，
+// 原目录全程不动，任何失败都可安全重试。退出码协议见 updater 模块文档。
+const
+  UpdaterExitOk = 0;
+  UpdaterExitCorrupt = 10;
+  UpdaterExitRepairFailed = 20;
+  UpdaterExitError = 30;
+
+function DataRootDir(): String;
+begin
+  Result := ExpandConstant('{localappdata}\EasyClassDesktop');
+end;
+
+function RunUpdater(const Params: String; var ExitCode: Integer): Boolean;
+begin
+  Result := Exec(ExpandConstant('{tmp}\EasyClassUpdater.exe'), Params, '',
+                 SW_SHOW, ewWaitUntilTerminated, ExitCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  DataRoot, Action: String;
+  ExitCode, Choice, Retries: Integer;
+begin
+  Result := '';
+  DataRoot := DataRootDir();
+  if not DirExists(DataRoot) then
+    Exit;  // 首次安装：无历史数据，不需要迁移
+
+  ExtractTemporaryFile('EasyClassUpdater.exe');
+
+  // 第一阶段：只读检测（0 健康 / 10 损坏 / 30 自身异常）
+  if not RunUpdater('check --data-root "' + DataRoot + '"', ExitCode) then
+  begin
+    Result := '数据自检程序启动失败，安装已终止。原始数据未被改动，可重新运行安装程序重试。';
+    Exit;
+  end;
+
+  if ExitCode = UpdaterExitOk then
+  begin
+    // 健康：直接执行迁移 + 原子替换
+    if not RunUpdater('run --data-root "' + DataRoot + '"', ExitCode) then
+    begin
+      Result := '数据迁移程序启动失败，安装已终止（原始数据未被改动）。';
+      Exit;
+    end;
+    if ExitCode <> UpdaterExitOk then
+    begin
+      Result := '数据迁移程序异常退出（退出码 ' + IntToStr(ExitCode) +
+                '），安装已终止（原始数据未被改动）。';
+      Exit;
+    end;
+    Exit;
+  end;
+
+  if ExitCode <> UpdaterExitCorrupt then
+  begin
+    // 自身异常：交互式询问，静默一律终止
+    if WizardSilent then
+    begin
+      Result := '数据自检程序异常退出（退出码 ' + IntToStr(ExitCode) +
+                '），已终止安装（原始数据未被改动）。';
+      Exit;
+    end;
+    if MsgBox('数据自检程序异常退出（退出码 ' + IntToStr(ExitCode) +
+              '）。原始数据未被改动。是否仍继续安装？',
+              mbError, MB_YESNO) = IDNO then
+      Result := '用户取消安装：数据自检程序异常。';
+    Exit;
+  end;
+
+  // 检测到数据损坏：静默安装直接终止（退出码由部署脚本处理）；交互式弹三选项重试环
+  if WizardSilent then
+  begin
+    Result := '静默模式下检测到本地数据损坏，已终止安装（原始数据未被改动）。' +
+              '请以交互方式重新运行安装程序，选择「尝试修复」或「重置损坏部分」。';
+    Exit;
+  end;
+
+  Retries := 0;
+  while True do
+  begin
+    // MsgBox 三按钮映射：是=尝试修复 / 否=重置损坏部分 / 取消=取消安装
+    Choice := MsgBox(
+      '安装前自检发现本地数据损坏。'#13#10 +
+      '「是」尝试修复：损坏页丢弃，其余数据保留，自动重试安装'#13#10 +
+      '「否」重置损坏部分：本地名单等数据将重建，损坏文件会先备份'#13#10 +
+      '「取消」终止安装（原始数据未被改动）',
+      mbError, MB_YESNOCANCEL);
+    if Choice = IDCANCEL then
+    begin
+      Result := '用户取消安装：检测到数据损坏（原始数据未被改动）。';
+      Exit;
+    end;
+    if Choice = IDYES then
+      Action := '--corrupt-action repair'
+    else
+      Action := '--corrupt-action reset';
+
+    if not RunUpdater('run --data-root "' + DataRoot + '" ' + Action, ExitCode) then
+    begin
+      Retries := Retries + 1;
+      if Retries >= 3 then
+      begin
+        Result := '数据迁移程序启动失败，安装已终止（原始数据未被改动）。';
+        Exit;
+      end;
+      Continue;
+    end;
+
+    if ExitCode = UpdaterExitOk then
+      Exit;  // 修复/重置成功并完成迁移替换，继续安装
+    if ExitCode = UpdaterExitRepairFailed then
+    begin
+      Retries := Retries + 1;
+      if Retries >= 3 then
+      begin
+        Result := '数据修复后仍存在损坏，安装已终止（原始数据未被改动，损坏文件已备份）。';
+        Exit;
+      end;
+      Continue;  // 修复失败：再弹三选项
+    end;
+    Result := '数据迁移程序异常退出（退出码 ' + IntToStr(ExitCode) +
+              '），安装已终止（原始数据未被改动）。';
+    Exit;
+  end;
 end;
 
 procedure InitializeWizard();
