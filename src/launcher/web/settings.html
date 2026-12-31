@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>设置 - EasyClass 课易</title>
+<style>
+:root{
+  --bg:#0f1419; --surface:#161d24; --surface-2:#1c242d; --surface-3:#232e39;
+  --border:#29333e; --border-strong:#3b4854;
+  --text:#e7edf3; --text-muted:#93a1b0; --text-faint:#7e8b98;
+  --accent:#45f3ff; --accent-ink:#062329; --accent-tint:rgba(69,243,255,.10); --accent-line:rgba(69,243,255,.42);
+  --success:#46b17b; --success-tint:rgba(70,177,123,.12);
+  --warning:#d9a441; --warning-tint:rgba(217,164,65,.12);
+  --danger:#e5655f; --danger-tint:rgba(229,101,95,.10);
+  --r-sm:4px; --r:8px; --r-lg:8px; --r-modal:16px;
+  --shadow:0 16px 40px rgba(0,0,0,.5);
+  --ease:cubic-bezier(.16,1,.3,1);
+  --font-ui:'Noto Sans SC',-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --font-mono:'SFMono-Regular',Consolas,monospace;
+}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html,body{min-height:100%}
+body{font-family:var(--font-ui);font-size:14px;line-height:1.6;color:var(--text);background:var(--bg);overflow-x:hidden}
+::selection{background:rgba(69,243,255,.28);color:#fff}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{font-family:inherit;cursor:pointer}
+
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 28px;background:rgba(22,29,36,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand-mark{width:36px;height:36px;border-radius:var(--r);background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;flex-shrink:0;overflow:hidden}
+.brand-mark img{width:100%;height:100%;object-fit:cover;display:block}
+.brand-title{font-size:17px;font-weight:600;letter-spacing:.2px;line-height:1.3}
+
+.main{max-width:640px;margin:0 auto;padding:28px 28px 48px}
+.page-head{margin-bottom:18px}
+.page-title{font-size:20px;font-weight:600;letter-spacing:.2px}
+.page-sub{font-size:12.5px;color:var(--text-muted);margin-top:3px}
+
+.settings-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:20px 22px}
+.setting-item{display:flex;align-items:center;justify-content:space-between;gap:22px}
+.setting-info{min-width:0}
+.setting-label{font-size:14.5px;font-weight:600;line-height:1.4}
+.setting-desc{font-size:12.5px;color:var(--text-muted);margin-top:6px;line-height:1.65}
+.setting-hint{display:none;font-size:12px;color:var(--warning);margin-top:8px}
+.setting-hint.show{display:block}
+
+/* 滑块开关：与 randamer 同款结构（.slider + input:checked） */
+.switch{position:relative;display:inline-block;width:60px;height:34px;flex-shrink:0}
+.switch input{opacity:0;width:0;height:0}
+.switch .slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background-color:#ccc;transition:.4s}
+.switch .slider:before{position:absolute;content:"";height:26px;width:26px;left:4px;bottom:4px;background-color:#fff;transition:.4s}
+.switch input:checked + .slider{background-color:var(--accent)}
+.switch input:checked + .slider:before{transform:translateX(26px)}
+.switch input:focus-visible + .slider{outline:2px solid var(--accent);outline-offset:2px}
+.switch .slider.round{border-radius:34px}
+.switch .slider.round:before{border-radius:50%}
+.switch.disabled{opacity:.45}
+.switch.disabled .slider{cursor:not-allowed}
+
+.toast-wrap{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:50}
+.toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--text);border-radius:var(--r);padding:10px 16px;font-size:12.5px;box-shadow:var(--shadow);animation:toast-in .25s var(--ease);max-width:360px}
+.toast.ok{border-color:rgba(70,177,123,.45)}
+.toast.err{border-color:rgba(229,101,95,.5)}
+@keyframes toast-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark"><img src="/logo.png" alt="" onerror="this.parentNode.textContent='易'"></div>
+    <div class="brand-title">设置</div>
+  </div>
+</header>
+
+<main class="main">
+  <div class="page-head">
+    <div class="page-title">设置</div>
+    <div class="page-sub">EasyClass 课易桌面端</div>
+  </div>
+
+  <section class="settings-card">
+    <div class="setting-item">
+      <div class="setting-info">
+        <div class="setting-label">开机自动启动</div>
+        <div class="setting-desc">开机后在后台静默运行 EasyClass 服务，不弹出主窗口。关闭仅取消下次开机自启，不会结束当前正在运行的后台服务。</div>
+        <div class="setting-hint" id="unsupportedHint">仅安装版可用：当前为源码直跑模式，不写入开机自启动。</div>
+      </div>
+      <label class="switch disabled" id="switchWrap" title="开机自动启动">
+        <input type="checkbox" id="autostartSwitch" aria-label="开机自动启动" disabled>
+        <span class="slider round"></span>
+      </label>
+    </div>
+  </section>
+</main>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+(function(){
+  const $ = (id) => document.getElementById(id);
+  let supported = false;
+  let busy = false;
+
+  function toast(text, kind){
+    const el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    el.textContent = text;
+    $('toastWrap').appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition='opacity .25s'; setTimeout(()=>el.remove(), 260); }, 3200);
+  }
+  async function api(path, options){
+    const res = await fetch(path, Object.assign({credentials:'same-origin'}, options || {}));
+    let data = null;
+    try { data = await res.json(); } catch(e) {}
+    return {ok: res.ok, status: res.status, data};
+  }
+
+  function render(state){
+    supported = !!(state && state.supported);
+    const sw = $('autostartSwitch');
+    sw.checked = !!(state && state.enabled);
+    const disabled = !supported || busy;
+    sw.disabled = disabled;
+    $('switchWrap').classList.toggle('disabled', disabled);
+    $('unsupportedHint').classList.toggle('show', !supported);
+  }
+
+  async function load(){
+    try {
+      const r = await api('/api/launcher/settings/autostart');
+      if(r.ok && r.data) render(r.data);
+      else toast((r.data && r.data.error) || '读取设置失败', 'err');
+    } catch(e) { toast('读取设置失败', 'err'); }
+  }
+
+  async function onToggle(){
+    const sw = $('autostartSwitch');
+    const want = sw.checked;
+    if(!supported || busy){ sw.checked = !want; return; }
+    busy = true;
+    render({supported: supported, enabled: want});
+    try {
+      const r = await api('/api/launcher/settings/autostart', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({enabled: want})
+      });
+      if(r.ok && r.data && r.data.ok){
+        busy = false;
+        render(r.data);
+        toast(want ? '已开启开机自动启动' : '已关闭开机自动启动', 'ok');
+      } else {
+        busy = false;
+        render({supported: supported, enabled: !want});
+        toast((r.data && r.data.error) || '保存失败', 'err');
+      }
+    } catch(e) {
+      busy = false;
+      render({supported: supported, enabled: !want});
+      toast('保存失败', 'err');
+    }
+  }
+
+  $('autostartSwitch').addEventListener('change', onToggle);
+  load();
+})();
+</script>
+</body>
+</html>

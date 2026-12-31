@@ -29,6 +29,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 ## 核心特性
 
 - **应用中心**：主窗口（课易应用中心）展示已安装应用与账号状态，支持启动、卸载、打开安装页浏览云端应用目录并一键安装 / 升级，安装进度通过 WebSocket 实时推送。
+- **开机自启动**：安装向导询问是否开机自动启动 EasyClass 后台服务（首次安装为是 / 否单选、默认「是」；覆盖安装 / 升级为按现状预选的复选框；静默安装按默认「是」写入）。登记在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值，启动命令为 `EasyClassLauncher.exe --daemon`（静默后台，不弹主窗口）；卸载时自动清除。主界面左下角的设置按钮可在设置窗口中随时开关。
 - **WebView2 多窗口托管**：所有应用界面运行在独立的原生 WebView 窗口中，由 `EasyClassWebview` 统一持有、恢复与会话鉴权；支持窗口持久化重放、LRU 淘汰、登录 / 账号 / 本地名单 / 前缀等模态子窗口。
 - **统一账号**：桌面端不保存本地密码，账号来自云端 EasyCore。`EasyCore` 本地服务托管云端会话 Cookie，通过专用 WebSocket 长连接与云端同步登录态，支持 SSO 跳转、子用户登录、设备码登录与退出登录。
 - **本地 / 云端双数据源**：工具列表同时展示本地与云端项目并带来源标签；云端不可用时自动降级为仅本地数据；打开不同来源的项目时，前端适配层自动把 API 与 WebSocket 指向对应来源。
@@ -123,7 +124,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 
 #### 1. 启动与进程守护
 
-1. 用户启动 `EasyClassLauncher.exe`（安装器创建的开始菜单 / 桌面快捷方式）。`SingleInstance` 互斥体保证只运行一个实例；重复启动会转发 `launcher.show` 并退出。新会话启动时清除上次遗留的退出意图。
+1. 用户启动 `EasyClassLauncher.exe`（安装器创建的开始菜单 / 桌面快捷方式），或由开机自启动的 `EasyClassLauncher.exe --daemon` 静默拉起。`SingleInstance` 互斥体保证只运行一个实例；重复启动会转发 `launcher.show` 并退出。新会话启动时清除上次遗留的退出意图。`--daemon` 不主动显示主窗口，但后台链（Launcher / EasyCore / Widgets）完整常驻。
 2. Launcher 依次拉起 `EasyCore`（账号与端口分配）与 `EasyClassWidgets`（托盘 / 原生能力），随后启动自己的本地 HTTP 服务（优先绑定 EasyCore 分配的端口，失败则回退随机端口）、IPC 服务，并启动 `supervision` 互监线程。
 3. Launcher 建立到 Webview 的工具会话（`WebviewSession`），通过它创建主窗口加载应用中心页面；Webview 由 Launcher 按需确保运行。
 4. 后台线程持续巡检：本地应用目录变化、账号变化（每 2 秒）、应用后端进程健康（每 1.5 秒，指数退避重启）。
@@ -172,7 +173,8 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 
 #### 5. 应用中心、安装与卸载
 
-- 应用中心（`src/launcher/web/index.html`）轮询 `/api/launcher/state` 并订阅 `/ws`，展示：账号卡片、已安装应用网格（启动 / 卸载）、安装任务进度与取消、打开「安装组件」窗口。
+- 应用中心（`src/launcher/web/index.html`）轮询 `/api/launcher/state` 并订阅 `/ws`，展示：账号卡片、已安装应用网格（启动 / 卸载）、安装任务进度与取消、打开「安装组件」窗口；左下角齿轮按钮打开设置窗口。
+- 设置页（`/settings` → `settings.html`，由 Launcher 以独立窗口 `settings` 打开，单实例、不持久化）目前仅提供「开机自动启动」开关：`GET /api/launcher/settings/autostart` 读取状态，`POST` 传入 `{enabled}` 立即写入或删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值（数据为 `"<当前 EasyClassLauncher.exe>" --daemon`）。仅当 Run 值存在且指向当前运行目录时判定为开启（与安装器判定一致）；源码直跑（未打包）时开关禁用并提示仅安装版可用；关闭开关不结束当前正在运行的后台服务。
 - 安装页（`/install` → `install.html`）拉取云端应用目录（`{cloud_base}/api/packages`，带 15 秒缓存，主备对冲），展示可安装 / 可升级应用，发起安装 / 卸载。
 - Launcher 同一时刻只允许一个安装任务，启动 `EasyClassPackageManager <mode> --package-id <id> --install-root <apps_dir>`（安装时附带 `--catalog-url`），逐行解析其 stdout JSON 事件（`progress` / `done` / `error`）并广播；取消任务会结束 PackageManager 并清理暂存目录与回滚点。
 - 安装器（`packagemanager/installer.py`）：
@@ -422,7 +424,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
 
 版本号唯一来源为 `src/easyclass_sdk/__init__.py` 的 `__version__`，`build.py` 读取后通过 `/DMyAppVersion=<版本>` 注入 `installer.iss`。
 
-安装脚本要点：仅简体中文界面；可选创建桌面快捷方式；卸载时先用 `taskkill /T /F` 结束各核心进程、应用进程与应用后端进程（含 `EasyClassPackageManager.exe`、`RandamerBackend.exe`），随后通过 `[UninstallDelete]`（`Type: filesandordirs; Name: "{app}"`）抹除整个安装目录（包括用户后续安装的 `apps\*` 与运行时产物）；安装目录与卸载注册信息位于当前用户下（`PrivilegesRequired=lowest`、`x64compatible`）。用户数据目录 `%LOCALAPPDATA%\EasyClassDesktop` 不随卸载删除。
+安装脚本要点：仅简体中文界面；可选创建桌面快捷方式；自定义「开机自动启动」询问页位于「附加任务」页之前——首次安装（无卸载注册项）显示是 / 否单选并默认「是」，覆盖安装 / 升级显示复选框并按 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值是否指向当前安装目录预选，静默安装按默认「是」写入，安装收尾阶段写入或删除该值，卸载时清除；卸载时先用 `taskkill /T /F` 结束各核心进程、应用进程与应用后端进程（含 `EasyClassPackageManager.exe`、`RandamerBackend.exe`），随后通过 `[UninstallDelete]`（`Type: filesandordirs; Name: "{app}"`）抹除整个安装目录（包括用户后续安装的 `apps\*` 与运行时产物）；安装目录与卸载注册信息位于当前用户下（`PrivilegesRequired=lowest`、`x64compatible`）。用户数据目录 `%LOCALAPPDATA%\EasyClassDesktop` 不随卸载删除。
 
 ### 持续集成（GitHub Actions）
 

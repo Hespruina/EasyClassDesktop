@@ -36,6 +36,36 @@ log = logging.getLogger("launcher")
 LAUNCHER_TOOL_ID = "EasyClassLauncher"
 LAUNCHER_VERSION = __version__
 
+# 开机自启动：当前用户 Run 键，与安装器 installer.iss 共用同一值名
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "EasyClassDesktop"
+
+
+def _autostart_supported() -> bool:
+    """仅 Windows 打包版可用；源码直跑时不写注册表，避免指向 Python 解释器。"""
+    return sys.platform == "win32" and paths.is_compiled()
+
+
+def _autostart_command() -> str:
+    return f'"{Path(sys.executable).resolve()}" --daemon'
+
+
+def _command_exe_path(command: str) -> str:
+    cmd = (command or "").strip()
+    if not cmd:
+        return ""
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        return cmd[1:end] if end > 1 else cmd[1:]
+    return cmd.split(None, 1)[0]
+
+
+def _same_windows_path(a, b) -> bool:
+    try:
+        return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+    except Exception:
+        return False
+
 
 def _scan_installed():
     root = paths.apps_dir()
@@ -157,6 +187,10 @@ class LauncherService:
         def install_page():
             return send_from_directory(str(launcher.web_dir), "install.html")
 
+        @app.route("/settings")
+        def settings_page():
+            return send_from_directory(str(launcher.web_dir), "settings.html")
+
         @app.route("/logo.png")
         def logo_png():
             logo = paths.resources_dir() / "logo.png"
@@ -193,6 +227,32 @@ class LauncherService:
                 return jsonify({"ok": True})
             except Exception as exc:  # noqa: BLE001
                 return jsonify({"ok": False, "error": str(exc)}), 500
+
+        @app.route("/api/launcher/settings_window", methods=["POST"])
+        def api_settings_window():
+            try:
+                launcher.open_settings_window()
+                return jsonify({"ok": True})
+            except Exception as exc:  # noqa: BLE001
+                return jsonify({"ok": False, "error": str(exc)}), 500
+
+        @app.route("/api/launcher/settings/autostart", methods=["GET"])
+        def api_autostart_get():
+            return jsonify({"ok": True, **launcher.get_autostart_state()})
+
+        @app.route("/api/launcher/settings/autostart", methods=["POST"])
+        def api_autostart_set():
+            body = request.get_json(silent=True) or {}
+            if not isinstance(body.get("enabled"), bool):
+                return jsonify({"ok": False, "error": "缺少 enabled 参数"}), 400
+            try:
+                state = launcher.set_autostart(body["enabled"])
+                return jsonify({"ok": True, **state})
+            except RuntimeError as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 400
+            except Exception as exc:  # noqa: BLE001
+                log.exception("写入开机自启动设置失败")
+                return jsonify({"ok": False, "error": f"写入自启动设置失败: {exc}"}), 500
 
         @app.route("/api/launcher/cancel", methods=["POST"])
         def api_cancel():
@@ -490,6 +550,63 @@ class LauncherService:
             persist=False,
         )
         log.info("已请求打开安装组件窗口 -> %s", url)
+
+    def open_settings_window(self):
+        session = self._webview_session
+        if session is None:
+            return
+        with self._lock:
+            if "settings" in session.desired:
+                try:
+                    session.focus_window("settings")
+                    return
+                except Exception:
+                    pass
+        url = self.launcher_url.rstrip("/") + "/settings"
+        session.create_window(
+            "settings",
+            url=url,
+            title="设置",
+            width=720,
+            height=560,
+            min_width=560,
+            min_height=460,
+            capabilities=["notify", "window"],
+            persist=False,
+        )
+        log.info("已请求打开设置窗口 -> %s", url)
+
+    # ---------- 设置：开机自动启动 ----------
+    def get_autostart_state(self):
+        """返回 {supported, enabled}；enabled 仅在 Run 值指向当前运行的程序目录时为真。"""
+        if not _autostart_supported():
+            return {"supported": False, "enabled": False}
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, winreg.KEY_READ) as key:
+                value, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+        except OSError:
+            return {"supported": True, "enabled": False}
+        exe = _command_exe_path(str(value or ""))
+        enabled = bool(exe) and _same_windows_path(exe, Path(sys.executable).resolve())
+        return {"supported": True, "enabled": enabled}
+
+    def set_autostart(self, enabled: bool):
+        if not _autostart_supported():
+            raise RuntimeError("仅安装版可用")
+        import winreg
+
+        if enabled:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, _autostart_command())
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+        return self.get_autostart_state()
 
     def _on_webview_event(self, name: str, data: dict):
         log.info("Webview 事件 %s: %s", name, data)
