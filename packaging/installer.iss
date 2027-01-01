@@ -16,6 +16,9 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={localappdata}\Programs\EasyClassDesktop
+; 仅在「浏览…」选目录时由 Inno 自动追加末级目录 EasyClassDesktop；
+; 用户在路径框手输或 /DIR= 时不会追加，[Code] 的 NormalizeInstallDir 负责补齐。
+AppendDefaultDirName=yes
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -77,8 +80,17 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyTextCounter.exe /T"; Fla
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM FloDot.exe /T"; Flags: runhidden; RunOnceId: "KillFloDot"
 
 [UninstallDelete]
-; 卸载时抹除整个安装目录：包含用户后续安装的 apps\*、运行时产物与其它 Inno 未登记文件
-Type: filesandordirs; Name: "{app}"
+; 只清理 EasyClass 自有子目录，绝不递归删除整个 {app}：
+; 旧版安装器可能把程序装进用户手选的任意目录（甚至盘符根），
+; 若直接 filesandordirs 删 {app} 会连带抹掉用户自己的文件。
+; 其余由 Inno 登记的 [Files] 会自动移除；apps\ 下含 PackageManager
+; 后续安装的应用（不在安装清单内），需显式清理。
+Type: filesandordirs; Name: "{app}\apps"
+Type: filesandordirs; Name: "{app}\EasyCore"
+Type: filesandordirs; Name: "{app}\EasyClassLauncher"
+Type: filesandordirs; Name: "{app}\EasyClassWebview"
+Type: filesandordirs; Name: "{app}\EasyClassWidgets"
+Type: filesandordirs; Name: "{app}\EasyClassPackageManager"
 
 [Code]
 const
@@ -156,6 +168,8 @@ const
   UpdaterExitCorrupt = 10;
   UpdaterExitRepairFailed = 20;
   UpdaterExitError = 30;
+  UpdaterExitLayoutCancelled = 40;
+  UpdaterExitLayoutRepaired = 41;
 
 function DataRootDir(): String;
 begin
@@ -173,18 +187,113 @@ begin
                  SW_SHOW, ewWaitUntilTerminated, ExitCode);
 end;
 
+function JoinPath(const Base, Child: String): String;
+begin
+  if (Length(Base) > 0) and (Base[Length(Base)] = '\') then
+    Result := Base + Child
+  else
+    Result := Base + '\' + Child;
+end;
+
+{ 目录里是否已经存在 EasyClass 程序内容（历史安装或升级场景） }
+function IsEasyClassInstallDir(const Dir: String): Boolean;
+begin
+  Result := FileExists(JoinPath(Dir, 'EasyClassLauncher\EasyClassLauncher.exe'))
+         or DirExists(JoinPath(Dir, 'EasyCore'))
+         or DirExists(JoinPath(Dir, 'EasyClassLauncher'))
+         or DirExists(JoinPath(Dir, 'apps'));
+end;
+
+{ 规范化安装目录：确保 EasyClass 始终落在独立子目录 EasyClassDesktop 中。
+  已是既有安装目录时保持原样，交给 updater 的 layout 检查决定是否迁移。 }
+function NormalizeInstallDir(const Dir: String): String;
+var
+  D, Leaf: String;
+begin
+  D := Trim(Dir);
+  while (Length(D) > 3) and (D[Length(D)] = '\') do
+    Delete(D, Length(D), 1);
+  if D = '' then
+  begin
+    Result := Dir;
+    Exit;
+  end;
+  if IsEasyClassInstallDir(D) then
+  begin
+    Result := D;
+    Exit;
+  end;
+  Leaf := ExtractFileName(D);
+  if CompareText(Leaf, 'EasyClassDesktop') = 0 then
+    Result := D
+  else
+    Result := JoinPath(D, 'EasyClassDesktop');
+end;
+
+{ 目录页点「下一步」时规范化用户手输的路径（Inno 的 AppendDefaultDirName
+  只对「浏览…」按钮生效）。升级时页面通常被隐藏，PrepareToInstall 兜底。 }
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Normalized: String;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then
+  begin
+    Normalized := NormalizeInstallDir(WizardForm.DirEdit.Text);
+    if CompareText(Normalized, WizardForm.DirEdit.Text) <> 0 then
+      WizardForm.DirEdit.Text := Normalized;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  DataRoot, Action: String;
+  DataRoot, Action, TargetDir: String;
   ExitCode, Choice, Retries: Integer;
 begin
   Result := '';
+
+  // 整目录释放（含 python313.dll 等运行时），通配符在 Inno 7 下递归覆盖子目录；
+  // 安装目录安全检查与数据迁移都依赖它，必须在最前面执行
+  ExtractTemporaryFiles('{tmp}\EasyClassUpdater\*');
+
+  // ---- 安装目录规范化（兜底静默安装 /DIR= 等跳过目录页的路径） ----
+  TargetDir := NormalizeInstallDir(WizardDirValue);
+  if CompareText(TargetDir, WizardDirValue) <> 0 then
+    WizardForm.DirEdit.Text := TargetDir;
+
+  // ---- 安装目录安全：盘符根 / 混装外部目录检测，必要时迁移到子目录 ----
+  // 0 安全（或用户选择暂不修复）/ 40 用户取消 / 41 已迁移 / 其它 异常
+  if WizardSilent then
+    Action := 'layout --install-dir "' + TargetDir + '" --silent'
+  else
+    Action := 'layout --install-dir "' + TargetDir + '"';
+  if not RunUpdater(Action, ExitCode) then
+  begin
+    Result := '安装目录安全检查程序启动失败，安装已终止（未改动任何文件）。';
+    Exit;
+  end;
+  if ExitCode = UpdaterExitLayoutCancelled then
+  begin
+    Result := '已取消安装：安装目录存在误删风险且未修复。';
+    Exit;
+  end;
+  if ExitCode = UpdaterExitLayoutRepaired then
+  begin
+    // updater 已把程序内容复制到 <原安装目录>\EasyClassDesktop，
+    // 并同步更新注册表、快捷方式与开机自启动；本次及后续安装都进该子目录
+    TargetDir := JoinPath(TargetDir, 'EasyClassDesktop');
+    WizardForm.DirEdit.Text := TargetDir;
+  end
+  else if ExitCode <> UpdaterExitOk then
+  begin
+    Result := '安装目录安全检查 / 迁移失败（退出码 ' + IntToStr(ExitCode) +
+              '），安装已终止（原文件未被删除）。';
+    Exit;
+  end;
+
   DataRoot := DataRootDir();
   if not DirExists(DataRoot) then
     Exit;  // 首次安装：无历史数据，不需要迁移
-
-  // 整目录释放（含 python313.dll 等运行时），通配符在 Inno 7 下递归覆盖子目录
-  ExtractTemporaryFiles('{tmp}\EasyClassUpdater\*');
 
   // 第一阶段：只读检测（0 健康 / 10 损坏 / 30 自身异常）
   if not RunUpdater('check --data-root "' + DataRoot + '"', ExitCode) then

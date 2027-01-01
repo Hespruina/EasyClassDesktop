@@ -1,4 +1,4 @@
-"""EasyClassUpdater —— 安装器内置的数据自检 / 迁移 / 修复 CLI（仅存在于安装包内）。
+r"""EasyClassUpdater —— 安装器内置的数据自检 / 迁移 / 修复 CLI（仅存在于安装包内）。
 
 ## 它解决什么问题
 
@@ -22,7 +22,9 @@ EasyClassUpdater.exe 随安装包分发但**不落地安装目录**：Inno 释�
 - 0   成功；
 - 10  检测到数据损坏（check 模式 / run 未给处置策略时）；
 - 20  修复尝试后仍有损坏（交互式安装会再弹三选项）；
-- 30  其它失败（updater 自身异常；数据未被改动，原目录保持原样）。
+- 30  其它失败（updater 自身异常；数据未被改动，原目录保持原样）；
+- 40  layout 模式：用户取消安装（安装目录存在风险且未修复）；
+- 41  layout 模式：已完成迁移，安装器应把 {app} 切到 <原安装目录>\EasyClassDesktop。
 
 ## 迁移蓝图怎么写
 
@@ -34,6 +36,8 @@ EXIT_OK = 0
 EXIT_CORRUPT = 10
 EXIT_REPAIR_FAILED = 20
 EXIT_ERROR = 30
+EXIT_LAYOUT_CANCELLED = 40
+EXIT_LAYOUT_REPAIRED = 41
 
 #: 迁移链的起点：meta.json 缺失（含所有已装 0.0.6 时代的数据）视为基础版本，
 #: 从链首开始逐级进位，首个迁移步骤负责补写 meta。

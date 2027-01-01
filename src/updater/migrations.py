@@ -71,6 +71,8 @@ MIGRATIONS: Dict[str, MigrationStep] = {
     '0.0.0': MigrationStep(to='0.0.7', steps=[_step_baseline_0_0_7]),
     # v0.0.8：无数据结构变更，空步骤占位保证迁移链不断（0.0.7 已装用户可正常升级）
     '0.0.7': MigrationStep(to='0.0.8', steps=[]),
+    # v0.0.9：安装目录安全修复（updater layout 模式 + installer 目录规整），无数据结构变更
+    '0.0.8': MigrationStep(to='0.0.9', steps=[]),
 }
 
 

@@ -108,8 +108,8 @@ class ChainTest(unittest.TestCase):
         from easyclass_sdk import __version__ as current_version
         chain = migrations.chain_steps(BASE_VERSION, current_version)
         self.assertEqual([(frm, step.to) for frm, step in chain],
-                         [('0.0.0', '0.0.7'), ('0.0.7', '0.0.8')])
-        # 已装 0.0.7 用户升级到当前版本链路可达
+                         [('0.0.0', '0.0.7'), ('0.0.7', '0.0.8'), ('0.0.8', '0.0.9')])
+        # 已装 0.0.8 用户升级到当前版本链路可达
         self.assertEqual([(frm, step.to) for frm, step in chain][-1][1], current_version)
 
 
