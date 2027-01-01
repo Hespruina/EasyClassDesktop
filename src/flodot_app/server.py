@@ -20,7 +20,8 @@ from pathlib import Path
 from flask import Flask, Response, jsonify, request
 from werkzeug.serving import make_server
 
-from easyclass_sdk import ipc, launcher, paths, widgets
+from easyclass_sdk import ipc, launcher, paths, widgets, winactions
+from widgets_service.flodot import action_defs
 
 log = logging.getLogger("flodot_app.server")
 
@@ -476,6 +477,83 @@ def create_app(web_dir: Path) -> Flask:
 
         threading.Thread(target=_run, name="flodot-open-account", daemon=True).start()
         return jsonify({"ok": True})
+
+    # ---------- 系统操作 / 打开文件辅助 ----------
+    @app.route("/api/flodot/system-actions", methods=["GET"])
+    def system_actions():
+        return jsonify({
+            "ok": True,
+            "actions": action_defs.SYSTEM_ACTIONS,
+            "network_schemes": list(winactions.NETWORK_SCHEMES),
+        })
+
+    @app.route("/api/flodot/system-icon/<system_id>", methods=["GET"])
+    def system_icon(system_id):
+        sid = str(system_id or "").strip()
+        allowed = set(action_defs.SYSTEM_ACTIONS_BY_ID.keys()) | {"generic_file"}
+        if sid not in allowed:
+            return _json_error(404, "图标不存在")
+        path = paths.resources_dir() / "system_icons" / f"{sid}.svg"
+        if not path.is_file():
+            return _json_error(404, "图标不存在")
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return _json_error(404, "图标不存在")
+        resp = Response(data, status=200, mimetype="image/svg+xml")
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    @app.route("/api/flodot/dialog/file", methods=["POST"])
+    def dialog_file():
+        body = request.get_json(silent=True) or {}
+        title = str(body.get("title") or "选择文件")
+        try:
+            result = widgets.call(
+                "open_file_dialog",
+                {"title": title, "directory": "", "filters": "所有文件 (*.*)"},
+                timeout=610.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _json_error(503, f"打开文件选择框失败：{exc}")
+        return jsonify({"ok": True, "path": (result or {}).get("path")})
+
+    @app.route("/api/flodot/dialog/folder", methods=["POST"])
+    def dialog_folder():
+        body = request.get_json(silent=True) or {}
+        title = str(body.get("title") or "选择文件夹")
+        try:
+            result = widgets.call(
+                "open_folder_dialog",
+                {"title": title, "directory": ""},
+                timeout=610.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _json_error(503, f"打开文件夹选择框失败：{exc}")
+        return jsonify({"ok": True, "path": (result or {}).get("path")})
+
+    @app.route("/api/flodot/admin/autostart", methods=["POST"])
+    def admin_autostart():
+        body = request.get_json(silent=True) or {}
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return _json_error(400, "缺少 enabled 参数")
+        result, err = _launcher_call("admin.autostart.set", {"enabled": enabled}, timeout=3600.0)
+        if err is not None:
+            return _json_error(400, err)
+        if not isinstance(result, dict) or result.get("ok") is False:
+            msg = result.get("error") if isinstance(result, dict) else None
+            return _json_error(400, str(msg or "更新管理员自启失败"))
+        return jsonify(result), 200
+
+    @app.route("/api/flodot/admin/state", methods=["GET"])
+    def admin_state():
+        result, err = _launcher_call("admin.state", {}, timeout=10.0)
+        if err is not None:
+            return _json_error(503, err)
+        if not isinstance(result, dict):
+            return _json_error(502, "管理员状态响应异常")
+        return jsonify(result), 200
 
     # ---------- 字体列表（代理 Widgets） ----------
     @app.route("/api/flodot/fonts", methods=["GET"])

@@ -75,6 +75,8 @@ MIGRATIONS: Dict[str, MigrationStep] = {
     '0.0.8': MigrationStep(to='0.0.9', steps=[]),
     # v0.0.10：无数据结构变更，空步骤占位保证迁移链不断（0.0.9 已装用户可正常升级）
     '0.0.9': MigrationStep(to='0.0.10', steps=[]),
+    # v0.0.11：FloDot 系统操作/管理员提权（配置在 flodot/config.json，无核心库结构变更）
+    '0.0.10': MigrationStep(to='0.0.11', steps=[]),
 }
 
 

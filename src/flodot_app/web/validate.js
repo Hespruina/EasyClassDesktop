@@ -7,6 +7,30 @@
   function isNum(v) { return typeof v === 'number' && isFinite(v); }
   function isInt(v) { return isNum(v) && Math.floor(v) === v; }
 
+  const SYSTEM_ACTION_IDS = [
+    'explorer', 'taskmgr', 'control_panel', 'show_desktop', 'lock',
+    'press_esc', 'press_alt_f4', 'shutdown', 'restart', 'pwsh', 'cmd'
+  ];
+  const NETWORK_SCHEMES = ['http', 'https', 'ftp', 'ftps', 'sftp', 'smb', 'ssh', 'telnet', 'ws', 'wss'];
+
+  function cleanTargetText(target) {
+    let s = String(target === null || target === undefined ? '' : target).trim();
+    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') s = s.slice(1, -1).trim();
+    return s;
+  }
+  function urlScheme(target) {
+    const s = cleanTargetText(target);
+    const m = /^([A-Za-z][A-Za-z0-9+.\-]*):/.exec(s);
+    if (!m) return '';
+    const scheme = m[1].toLowerCase();
+    if (scheme.length === 1) {
+      const rest = s.charAt(2);
+      if (rest === '\\' || rest === '/' || rest === '') return '';
+    }
+    return scheme;
+  }
+  function isBool(v) { return typeof v === 'boolean'; }
+
   function resolveRosterCount(ctx) {
     // ctx: {schema, params, appId, opts}
     const rosterField = (ctx.schema || []).find(function (x) { return x.type === 'roster'; });
@@ -175,7 +199,7 @@
 
       const a = b.action || {};
       const type = a.type;
-      if (['none', 'open_app', 'shortcut'].indexOf(type) < 0) add(p + '.action.type', '动作类型无效');
+      if (['none', 'open_app', 'shortcut', 'run', 'system'].indexOf(type) < 0) add(p + '.action.type', '动作类型无效');
       if (type === 'open_app') {
         if (!a.app_id) add(p + '.action.app_id', '请选择要打开的应用');
       } else if (type === 'shortcut') {
@@ -189,6 +213,42 @@
             validateSchema(sc.params_schema, a.params, p + '.params', add, {
               schema: sc.params_schema, params: a.params, appId: a.app_id, opts: opts
             });
+          }
+        }
+      } else if (type === 'run') {
+        const params = a.params;
+        if (!params || typeof params !== 'object' || Array.isArray(params)) {
+          add(p + '.action.params', '打开文件参数格式错误');
+        } else {
+          const target = typeof params.path === 'string' ? params.path.trim() : '';
+          if (!target) add(p + '.action.params.path', '请选择要打开的文件、文件夹或链接');
+          else {
+            const scheme = urlScheme(target);
+            if (scheme && NETWORK_SCHEMES.indexOf(scheme) >= 0 && params.elevate === true) {
+              add(p + '.action.params.elevate', '网络协议链接不支持以管理员权限打开');
+            }
+          }
+          if (!isBool(params.elevate)) add(p + '.action.params.elevate', '以管理员权限必须为布尔值');
+          if (params.elevate_mode !== 'instant' && params.elevate_mode !== 'admin_autostart') {
+            add(p + '.action.params.elevate_mode', '提权方式无效');
+          }
+        }
+      } else if (type === 'system') {
+        const params = (!a.params || typeof a.params !== 'object' || Array.isArray(a.params)) ? null : a.params;
+        if (SYSTEM_ACTION_IDS.indexOf(a.system_id) < 0) add(p + '.action.system_id', '请选择系统操作');
+        else if (!params) {
+          add(p + '.action.params', '系统操作参数格式错误');
+        } else {
+          const sid = a.system_id;
+          if (sid === 'shutdown' || sid === 'restart') {
+            if (!isBool(params.confirm)) add(p + '.action.params.confirm', '二次确认必须为布尔值');
+          } else if (sid === 'pwsh' || sid === 'cmd') {
+            if (typeof params.command !== 'string' || !params.command.trim()) add(p + '.action.params.command', '请输入要执行的命令');
+            if (!isBool(params.show_window)) add(p + '.action.params.show_window', '显示窗口必须为布尔值');
+            if (!isBool(params.elevate)) add(p + '.action.params.elevate', '以管理员权限必须为布尔值');
+            if (params.elevate_mode !== 'instant' && params.elevate_mode !== 'admin_autostart') {
+              add(p + '.action.params.elevate_mode', '提权方式无效');
+            }
           }
         }
       }

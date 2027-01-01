@@ -19,6 +19,7 @@ from werkzeug.serving import make_server
 
 from easyclass_sdk import (
     __version__,
+    administrator,
     cloud,
     easycore,
     ipc,
@@ -28,6 +29,7 @@ from easyclass_sdk import (
     process,
     supervision,
     widgets,
+    winadmin,
 )
 from easyclass_sdk.webview_client import WebviewSession
 from easyclass_sdk.ws_hub import WsHub
@@ -45,6 +47,11 @@ AUTOSTART_VALUE_NAME = "EasyClassDesktop"
 AUTO_UPDATE_START_DELAY = 5.0
 AUTO_UPDATE_INTERVAL = 1800.0
 AUTO_UPDATE_RETRY_INTERVAL = 300.0
+
+# 管理员自启引导高亮时长（秒）
+ADMIN_GUIDE_DURATION = 6.0
+# 等待用户响应 UAC / 提权助手启动的超时（秒）
+ADMIN_ENSURE_TIMEOUT = 3600.0
 
 
 def _autostart_supported() -> bool:
@@ -153,6 +160,8 @@ class LauncherService:
         self._backend_failures = {}
         self._backend_next_try = {}
         self._webview_session = None
+        self._admin_ensure_lock = threading.Lock()
+        self._admin_guide_until = 0.0
         self.ws_hub = WsHub()
         # 正在更新中的组件（小写 id）：暂停后端巡检自动拉起，避免文件替换期间被占用
         self._paused_backends = set()
@@ -184,6 +193,11 @@ class LauncherService:
         self._webview_session.start()
         if show_ui:
             threading.Thread(target=self.show_launcher, name="launcher-show", daemon=True).start()
+        threading.Thread(
+            target=self._maybe_start_admin_helper,
+            name="launcher-admin-helper",
+            daemon=True,
+        ).start()
 
     def _boot_services(self):
         # 本地 EasyCore 负责账号与端口分配
@@ -280,14 +294,29 @@ class LauncherService:
             body = request.get_json(silent=True) or {}
             if not isinstance(body.get("enabled"), bool):
                 return jsonify({"ok": False, "error": "缺少 enabled 参数"}), 400
+            admin = body.get("admin", False)
+            if not isinstance(admin, bool):
+                return jsonify({"ok": False, "error": "admin 参数格式无效"}), 400
             try:
-                state = launcher.set_autostart(body["enabled"])
+                state = launcher.set_autostart_config(body["enabled"], admin)
                 return jsonify({"ok": True, **state})
             except RuntimeError as exc:
                 return jsonify({"ok": False, "error": str(exc)}), 400
             except Exception as exc:  # noqa: BLE001
                 log.exception("写入开机自启动设置失败")
                 return jsonify({"ok": False, "error": f"写入自启动设置失败: {exc}"}), 500
+
+        @app.route("/api/launcher/settings/guide", methods=["GET"])
+        def api_guide():
+            until = float(launcher._admin_guide_until or 0.0)
+            active = until > time.time()
+            return jsonify(
+                {
+                    "ok": True,
+                    "highlight": "admin_autostart" if active else "",
+                    "until": until if active else 0.0,
+                }
+            )
 
         @app.route("/api/launcher/settings/auto_update", methods=["GET"])
         def api_auto_update_get():
@@ -484,6 +513,36 @@ class LauncherService:
             return {"ok": True, "backends": self._installed_backends()}
         if method == "backends.ensure":
             return self.backends_ensure(str(params.get("app_id") or ""))
+        if method == "admin.state":
+            state = self.get_autostart_state()
+            return {
+                "ok": True,
+                "enabled": bool(state.get("admin_enabled")),
+                "admin_enabled": bool(state.get("admin_enabled")),
+                "normal_enabled": bool(state.get("enabled")),
+                "helper_alive": administrator.service_alive(timeout=0.6),
+                "uac_prompt_disabled": bool(state.get("uac_prompt_disabled")),
+                "process_elevated": winadmin.is_admin(),
+            }
+        if method == "admin.ensure":
+            try:
+                return self.ensure_admin_helper()
+            except RuntimeError as exc:
+                raise ipc.IpcError(str(exc))
+        if method == "admin.guide":
+            self.show_admin_guide()
+            return {"ok": True}
+        if method == "admin.autostart.set":
+            enabled = bool(params.get("enabled"))
+            try:
+                if enabled:
+                    self.set_autostart_config(True, True)
+                else:
+                    # 关闭管理员自启子选项：恢复普通自启（总开关保持开）
+                    self.set_autostart_config(True, False)
+            except RuntimeError as exc:
+                raise ipc.IpcError(str(exc))
+            return {"ok": True, **self.get_autostart_state()}
         if method == "shutdown":
             threading.Thread(target=self._shutdown_guarded, name="launcher-shutdown", daemon=True).start()
             return {"ok": True}
@@ -638,22 +697,20 @@ class LauncherService:
         log.info("已请求打开设置窗口 -> %s", url)
 
     # ---------- 设置：开机自动启动 ----------
-    def get_autostart_state(self):
-        """返回 {supported, enabled}；enabled 仅在 Run 值指向当前运行的程序目录时为真。"""
+    def _read_normal_autostart(self) -> bool:
         if not _autostart_supported():
-            return {"supported": False, "enabled": False}
+            return False
         import winreg
 
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, winreg.KEY_READ) as key:
                 value, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
         except OSError:
-            return {"supported": True, "enabled": False}
+            return False
         exe = _command_exe_path(str(value or ""))
-        enabled = bool(exe) and _same_windows_path(exe, Path(sys.executable).resolve())
-        return {"supported": True, "enabled": enabled}
+        return bool(exe) and _same_windows_path(exe, Path(sys.executable).resolve())
 
-    def set_autostart(self, enabled: bool):
+    def _write_normal_autostart(self, enabled: bool) -> None:
         if not _autostart_supported():
             raise RuntimeError("仅安装版可用")
         import winreg
@@ -667,7 +724,143 @@ class LauncherService:
                     winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
             except FileNotFoundError:
                 pass
+
+    def get_autostart_state(self):
+        """返回开机自启状态：普通 Run 项与管理员计划任务分别标记。"""
+        uac_no_prompt = winadmin.uac_prompt_disabled()
+        if not _autostart_supported():
+            return {
+                "supported": False,
+                "enabled": False,
+                "admin_enabled": False,
+                "on": False,
+                "admin_task": winadmin.ADMIN_TASK_NAME,
+                "uac_prompt_disabled": uac_no_prompt,
+            }
+        normal = self._read_normal_autostart()
+        try:
+            admin_task = winadmin.task_installed()
+        except Exception:
+            admin_task = False
+        return {
+            "supported": True,
+            "enabled": normal,
+            "admin_enabled": admin_task,
+            "on": bool(normal or admin_task),
+            "admin_task": winadmin.ADMIN_TASK_NAME,
+            "uac_prompt_disabled": uac_no_prompt,
+        }
+
+    def ensure_admin_helper(self, timeout: float = None) -> dict:
+        """确保提权助手 AdministratorTool 正在运行；必要时触发 UAC。"""
+        wait_timeout = float(timeout if timeout is not None else ADMIN_ENSURE_TIMEOUT)
+        if administrator.service_alive(timeout=0.8):
+            rt = dict(administrator.info() or {})
+            rt["ok"] = True
+            return rt
+        with self._admin_ensure_lock:
+            if administrator.service_alive(timeout=0.8):
+                rt = dict(administrator.info() or {})
+                rt["ok"] = True
+                return rt
+            if lifecycle.is_shutting_down():
+                raise RuntimeError("EasyClass 正在退出")
+            cmd = administrator.helper_command()
+            exe = Path(cmd[0]) if cmd else Path("")
+            compiled_helper = len(cmd) == 1
+            if compiled_helper and (not cmd or not exe.exists()):
+                raise RuntimeError(f"找不到管理员助手程序：{exe}")
+            if compiled_helper:
+                cwd = str(exe.parent)
+            else:
+                cwd = str(paths.source_root() or Path.cwd())
+            if winadmin.is_admin():
+                process.spawn_detached_command(
+                    cmd,
+                    cwd=cwd,
+                    env=paths.source_env(),
+                    log_name="administrator_tool",
+                )
+            else:
+                params = subprocess.list2cmdline(cmd[1:]) if len(cmd) > 1 else ""
+                ok, err, _code = winadmin.shell_execute_runas(
+                    cmd[0], params, cwd=cwd, show=winadmin.SW_HIDE
+                )
+                if not ok:
+                    if err == winadmin.ERROR_CANCELLED:
+                        raise RuntimeError("已取消管理员授权")
+                    raise RuntimeError(f"无法启动管理员助手（错误码 {err}）")
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                if lifecycle.is_shutting_down():
+                    raise RuntimeError("EasyClass 正在退出")
+                if administrator.service_alive(timeout=0.6):
+                    rt = dict(administrator.info() or {})
+                    rt["ok"] = True
+                    return rt
+                time.sleep(0.2)
+            raise RuntimeError("等待管理员助手启动超时")
+
+    def _set_admin_task(self, enabled: bool) -> None:
+        rt = self.ensure_admin_helper()
+        try:
+            res = administrator.call(
+                "autostart.set", {"enabled": bool(enabled)}, timeout=60.0, runtime=rt
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(str(exc))
+        if not isinstance(res, dict) or not res.get("ok"):
+            msg = (res or {}).get("error") if isinstance(res, dict) else None
+            raise RuntimeError(str(msg or "更新管理员自启任务失败"))
+
+    def set_autostart_config(self, enabled: bool, admin: bool = False):
+        """总开关 + 管理员子选项：关闭总开关时两者都取消。"""
+        if not _autostart_supported():
+            raise RuntimeError("仅安装版可用")
+        enabled = bool(enabled)
+        admin = bool(admin) and enabled
+        try:
+            task_now = winadmin.task_installed()
+        except Exception:
+            task_now = False
+        if admin:
+            if not task_now:
+                self._set_admin_task(True)
+            self._write_normal_autostart(False)
+        elif enabled:
+            if task_now:
+                self._set_admin_task(False)
+            self._write_normal_autostart(True)
+        else:
+            if task_now:
+                self._set_admin_task(False)
+            self._write_normal_autostart(False)
         return self.get_autostart_state()
+
+    def set_autostart(self, enabled: bool):
+        return self.set_autostart_config(enabled, False)
+
+    def _maybe_start_admin_helper(self) -> None:
+        """管理员自启开关开启时，手动启动也异步尝试一次提权（不强制）。"""
+        if not _autostart_supported() or lifecycle.is_shutting_down():
+            return
+        try:
+            if not winadmin.task_installed():
+                return
+        except Exception:
+            return
+        try:
+            self.ensure_admin_helper(timeout=ADMIN_ENSURE_TIMEOUT)
+            log.info("管理员自启已开启：管理员助手已就绪")
+        except Exception as exc:  # noqa: BLE001
+            log.info("手动启动尝试提权未完成（可稍后点击特权按钮重试）: %s", exc)
+
+    def show_admin_guide(self) -> None:
+        """唤起设置窗口并高亮“以管理员权限自启动”开关。"""
+        self._admin_guide_until = time.time() + ADMIN_GUIDE_DURATION
+        threading.Thread(
+            target=self.open_settings_window, name="launcher-guide-settings", daemon=True
+        ).start()
 
     # ---------- 设置：自动更新 ----------
     def get_auto_update_state(self):
@@ -1571,6 +1764,17 @@ class LauncherService:
                 self._ensure_pid_dead(info.get("pid"), wait_timeout=3.0)
         except Exception:
             pass
+        # 通知提权助手退出（若在运行）；失败时由助手自身的 Launcher 存活巡检兜底退出
+        try:
+            rt = administrator.info()
+            if rt:
+                try:
+                    administrator.call("shutdown", {}, timeout=2.0, runtime=rt)
+                except Exception:
+                    pass
+                self._ensure_pid_dead(rt.get("pid"), wait_timeout=3.0)
+        except Exception:
+            pass
         # 本地数据核（EasyCore 子进程）直接结束
         try:
             info = paths.read_runtime("localdata")
@@ -1616,7 +1820,7 @@ class LauncherService:
             remaining = []
             targets = [
                 paths.runtime_file(name)
-                for name in ("launcher", "easycore", "localdata", "widgets", "webview")
+                for name in ("launcher", "easycore", "localdata", "widgets", "webview", "administrator_tool")
             ]
             try:
                 targets.extend(paths.runtime_dir().glob("backend_*.json"))

@@ -83,6 +83,30 @@
         body: '{}'
       });
     },
+    pickFile: function () {
+      return request('/api/flodot/dialog/file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ title: '选择要打开的文件' })
+      });
+    },
+    pickFolder: function () {
+      return request('/api/flodot/dialog/folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ title: '选择要打开的文件夹' })
+      });
+    },
+    enableAdminAutostart: function (enabled) {
+      return request('/api/flodot/admin/autostart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ enabled: !!enabled })
+      });
+    },
+    getAdminState: function () {
+      return request('/api/flodot/admin/state', { method: 'GET' });
+    },
     getFonts: function () {
       return request('/api/flodot/fonts', { method: 'GET' });
     }

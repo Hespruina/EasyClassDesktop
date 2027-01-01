@@ -40,7 +40,7 @@ log = logging.getLogger('updater.workflow')
 
 #: 全套桌面进程（与 installer.iss [UninstallRun] 同一份清单，防止进程占文件）
 PROCESS_NAMES = (
-    'EasyClassLauncher.exe', 'EasyClassPackageManager.exe', 'EasyClassWebview.exe',
+    'EasyClassLauncher.exe', 'EasyClassAdministratorTool.exe', 'EasyClassPackageManager.exe', 'EasyClassWebview.exe',
     'EasyClassWidgets.exe', 'EasyCore.exe', 'Randamer.exe', 'RandamerBackend.exe',
     'EasyCounter.exe', 'EasyTasks.exe', 'EasySeats.exe', 'EasyScore.exe',
     'EasyTextCounter.exe', 'FloDot.exe',

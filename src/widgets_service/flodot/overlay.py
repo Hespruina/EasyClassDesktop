@@ -6,10 +6,12 @@
 import copy
 import json
 import logging
+import os
 
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
+    QFileInfo,
     QPoint,
     QPointF,
     QRect,
@@ -33,17 +35,18 @@ from PySide6.QtGui import (
     QRegion,
 )
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
+from PySide6.QtWidgets import QFileIconProvider
 
-from easyclass_sdk import paths
+from easyclass_sdk import paths, winactions
 
+from . import action_defs
 from . import config as config_mod
-from .render_util import load_pixmap, load_pixmap_from_path, parse_color
+from .render_util import load_pixmap, load_pixmap_from_path, load_svg_pixmap, parse_color
 
 log = logging.getLogger("widgets_service.flodot.overlay")
 
 MIN_RADIUS = 18
 SNAP_DISTANCE = 25
-EDGE_OFFSET = config_mod.EDGE_OFFSET
 MENU_RADIUS = 15
 MENU_LEAVE_TIMEOUT = 1500
 MENU_ANIM_DURATION = 300
@@ -56,7 +59,7 @@ MENU_ICON_SIZE = 24
 
 
 class FloDotOverlay(QWidget):
-    actionTriggered = Signal(dict)
+    actionTriggered = Signal(dict, int)
     positionChanged = Signal(int, int, bool, str)
     hideRequested = Signal()
     settingsRequested = Signal()
@@ -80,6 +83,7 @@ class FloDotOverlay(QWidget):
         self._buttons = []
         self._icon_cache = {}
         self._app_icon_cache = None
+        self._file_icon_provider = None
 
         # 交互/动画状态（沿用 demo）
         self._is_dragging = False
@@ -96,7 +100,6 @@ class FloDotOverlay(QWidget):
 
         self._drag_from_snap = False
         self._drag_start_snap_side = None
-        self._drag_snap_rect_value = None
 
         # 形态切换动画（贴边/取消贴边）
         self._morph_anim = QVariantAnimation(self)
@@ -185,11 +188,10 @@ class FloDotOverlay(QWidget):
         self._img_menu_from = None
         self._img_menu_to = None
         self._img_menu_progress = 0.0
-        self._img_m2b_from = None
-        self._img_m2b_to = None
         self._img_m2b_progress = 0.0
 
         self._context_menu = None
+        self._action_foreground_hwnd = 0
 
         self._load_visual_config(self._config)
         self._init_ui()
@@ -267,6 +269,13 @@ class FloDotOverlay(QWidget):
             self._corner_radius = float(MIN_RADIUS)
         self.move(x, y)
         self._update_current_screen()
+        if snapped and self._current_screen is not None:
+            # 贴边位置始终按当前屏幕可用区域重新对齐，
+            # 顺带修正旧版配置里带有 EDGE_OFFSET 残留空隙的贴边坐标。
+            geo = self._current_screen.availableGeometry()
+            y = max(geo.top(), min(y, max(geo.top(), geo.bottom() - self._diameter + 1)))
+            self.move(int(self._snap_x(geo, self._snap_side)), int(y))
+            self._update_current_screen()
 
     def apply_config(self, config: dict) -> None:
         """热更新配置：重绘/调整尺寸/颜色/透明度/背景图/菜单网格。"""
@@ -287,10 +296,7 @@ class FloDotOverlay(QWidget):
             geo = screen.availableGeometry()
             if snapped:
                 side = ball.get("snap_side")
-                if side == "left":
-                    x = geo.left() - d // 2 + EDGE_OFFSET
-                else:
-                    x = geo.right() - d // 2 - EDGE_OFFSET
+                x = self._snap_x(geo, side)
                 try:
                     y = int(ball.get("y", 0))
                 except Exception:
@@ -316,6 +322,18 @@ class FloDotOverlay(QWidget):
             self.setFixedSize(d, d)
             self.move(int(x), int(y))
             self._update_current_screen()
+            try:
+                # 让覆盖层持有的配置副本与刚对齐后的实际位置保持一致，
+                # 避免菜单收起等回退路径又用旧坐标还原出贴边空隙。
+                ball_ref = self._config.setdefault("ball", {})
+                ball_ref.update({
+                    "x": int(x),
+                    "y": int(y),
+                    "snapped": bool(self._is_snapped),
+                    "snap_side": self._snap_side,
+                })
+            except Exception:
+                pass
             try:
                 same_as_saved = (
                     int(ball.get("x", 0)) == int(x)
@@ -371,6 +389,14 @@ class FloDotOverlay(QWidget):
         if self._current_screen is not None:
             return self._current_screen
         return QApplication.primaryScreen()
+
+    def _snap_x(self, geo, side: str) -> int:
+        """贴边时悬浮球窗口的 x 坐标：可见半圆的平直边与屏幕边缘严格重合，不留空隙。"""
+        return config_mod.snap_ball_x(self._diameter, geo, side)
+
+    def _visible_width(self) -> int:
+        """贴边后可见部分的宽度（裁掉 d // 2 宽的半圆后剩余的宽度）。"""
+        return self._diameter - self._diameter // 2
 
     def shutdown(self) -> None:
         self._stop_animations()
@@ -436,7 +462,6 @@ class FloDotOverlay(QWidget):
         self._opened_from_snap_side = None
         self._snap_ball_geo_before_menu = None
         self._img_menu_from = self._img_menu_to = None
-        self._img_m2b_from = self._img_m2b_to = None
         if was_menu:
             # 恢复为配置中记录的球态位置（控制器始终与配置保持同步）
             d = self._diameter
@@ -448,6 +473,11 @@ class FloDotOverlay(QWidget):
                 by = int(ball.get("y", self.y()))
             except Exception:
                 bx, by = self.x(), self.y()
+            if saved_snapped:
+                # 贴边位置一律按屏幕几何重新求值，不依赖可能过期的持久化坐标
+                geo = self._screen_geo()
+                bx = self._snap_x(geo, ball.get("snap_side"))
+                by = max(geo.top(), min(by, max(geo.top(), geo.bottom() - d + 1)))
             self.move(bx, by)
             if saved_snapped:
                 self._is_snapped = True
@@ -633,7 +663,7 @@ class FloDotOverlay(QWidget):
         if not isinstance(label, str) or not label.strip():
             return False
         action = button.get("action") or {}
-        return action.get("type") in ("open_app", "shortcut")
+        return action.get("type") in ("open_app", "shortcut", "run", "system")
 
     def _auto_icon_path(self, button) -> str:
         action = button.get("action") or {}
@@ -681,6 +711,34 @@ class FloDotOverlay(QWidget):
             if key not in self._icon_cache:
                 self._icon_cache[key] = load_pixmap(asset)
             return self._icon_cache[key]
+        action = button.get("action") or {}
+        atype = action.get("type")
+        if atype == "system":
+            system_id = str(action.get("system_id") or "").strip()
+            return self._system_icon_pixmap(system_id)
+        if atype == "run":
+            params = action.get("params") if isinstance(action.get("params"), dict) else {}
+            target = str(params.get("path") or "").strip()
+            if not target or winactions.url_scheme(target):
+                return self._system_icon_pixmap("generic_file")
+            expanded = winactions.expand_target(target)
+            if not expanded or not os.path.exists(expanded):
+                return self._system_icon_pixmap("generic_file")
+            key = f"fileicon:{expanded.lower()}"
+            if key not in self._icon_cache:
+                pm = None
+                try:
+                    if self._file_icon_provider is None:
+                        self._file_icon_provider = QFileIconProvider()
+                    qicon = self._file_icon_provider.icon(QFileInfo(expanded))
+                    if qicon is not None and not qicon.isNull():
+                        pm = qicon.pixmap(64, 64)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("读取文件图标失败 %s: %s", expanded, exc)
+                if pm is None or pm.isNull():
+                    pm = self._system_icon_pixmap("generic_file")
+                self._icon_cache[key] = pm
+            return self._icon_cache[key]
         path = self._auto_icon_path(button)
         if not path:
             return None
@@ -688,6 +746,20 @@ class FloDotOverlay(QWidget):
         if key not in self._icon_cache:
             self._icon_cache[key] = load_pixmap_from_path(path)
         return self._icon_cache[key]
+
+    def _system_icon_pixmap(self, name: str):
+        key = f"sysicon:{name}"
+        if key in self._icon_cache:
+            return self._icon_cache[key]
+        pm = None
+        try:
+            path = paths.resources_dir() / "system_icons" / f"{name}.svg"
+            if path.is_file():
+                pm = load_svg_pixmap(path, 64)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("加载系统操作图标失败 %s: %s", name, exc)
+        self._icon_cache[key] = pm
+        return pm
 
     def _draw_menu_elements(self, painter: QPainter, rect: QRect) -> None:
         cells = self._menu_grid()
@@ -774,20 +846,52 @@ class FloDotOverlay(QWidget):
         geo = geo or self._screen_geo()
         return self._expanded_rect_for_center(ball_rect.center(), geo)
 
-    def _placement_for_state(self, state: str, rect: QRectF):
+    def _state_style(self, state: str):
+        """返回某形态的图片变换 (offset_x, offset_y, scale)。"""
+        st = self._states.get(state) or {"offset_x": 0.0, "offset_y": 0.0, "scale": 1.0}
+        return (float(st["offset_x"]), float(st["offset_y"]), float(st["scale"]))
+
+    @staticmethod
+    def _blend_styles(a, b, t):
+        try:
+            t = max(0.0, min(1.0, float(t)))
+        except Exception:
+            t = 0.0
+        return (
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        )
+
+    def _placement_for_style(self, style, rect: QRectF):
         if self._bg_image is None or self._bg_image.isNull():
             return None
         iw = float(self._bg_image.width())
         ih = float(self._bg_image.height())
         if iw <= 0 or ih <= 0:
             return None
-        st = self._states.get(state) or {"offset_x": 0.0, "offset_y": 0.0, "scale": 1.0}
-        base = max(rect.width() / iw, rect.height() / ih) * float(st["scale"])
+        off_x, off_y, scale = style
+        base = max(rect.width() / iw, rect.height() / ih) * float(scale)
         w = iw * base
         h = ih * base
-        cx = rect.x() + rect.width() / 2.0 + float(st["offset_x"])
-        cy = rect.y() + rect.height() / 2.0 + float(st["offset_y"])
+        cx = rect.x() + rect.width() / 2.0 + float(off_x)
+        cy = rect.y() + rect.height() / 2.0 + float(off_y)
         return (cx, cy, w, h)
+
+    def _placement_for_state(self, state: str, rect: QRectF):
+        return self._placement_for_style(self._state_style(state), rect)
+
+    def _placement_for_blend(self, state_a: str, state_b: str, t: float, rect: QRectF):
+        """按 t 混合两个状态的偏移/缩放，并直接定位在当前窗口几何 rect 上。
+
+        拖动过程中窗口会随鼠标移动/缩放；若沿用拖动开始时的旧矩形做插值，图片会滞后于
+        窗口，把窗口底下那层背景色露出来。以当前 rect 为锚点混合状态参数即可保证
+        图片始终贴着窗口几何走。
+        """
+        return self._placement_for_style(
+            self._blend_styles(self._state_style(state_a), self._state_style(state_b), t),
+            rect,
+        )
 
     @staticmethod
     def _lerp_placement(a, b, t):
@@ -810,26 +914,24 @@ class FloDotOverlay(QWidget):
         """返回当前帧背景图在屏幕坐标中的放置 (center_x, center_y, w, h)。"""
         if self._bg_image is None or self._bg_image.isNull():
             return None
-        geo = self._screen_geo()
+        frame = QRectF(self.frameGeometry())
         if self._menu_to_ball_animating:
-            return self._lerp_placement(self._img_m2b_from, self._img_m2b_to, self._img_m2b_progress)
+            # 菜单拖成球：窗口一边跟随鼠标一边缩小，图片端点必须锚在当前窗口几何上
+            return self._placement_for_blend("expanded", "normal", self._img_m2b_progress, frame)
         if self._morph_anim.state() == QVariantAnimation.State.Running and self._img_morph_from is not None:
             return self._lerp_placement(self._img_morph_from, self._img_morph_to, self._img_morph_progress)
         if self._menu_animating:
             return self._lerp_placement(self._img_menu_from, self._img_menu_to, self._img_menu_progress)
         if self._menu_open:
-            return self._placement_for_state("expanded", QRectF(self.frameGeometry()))
+            return self._placement_for_state("expanded", frame)
         if self._drag_from_snap:
+            # 拖出贴边：窗口随鼠标移动，贴边态/常规态都按当前窗口几何定位后再按裁切进度混合，
+            # 不能再用拖动开始时的旧窗口矩形，否则图片会滞后于窗口并露出底色
             side = self._drag_start_snap_side if self._drag_start_snap_side in ("left", "right") else "right"
-            start_rect = self._drag_snap_rect_value
-            if start_rect is None:
-                start_rect = QRectF(self._window_start_pos.x(), self._window_start_pos.y(), self._diameter, self._diameter)
-            start = self._placement_for_state(f"snap_{side}", start_rect)
-            target = self._placement_for_state("normal", QRectF(self.frameGeometry()))
-            return self._lerp_placement(start, target, 1.0 - self._clip_factor)
+            return self._placement_for_blend(f"snap_{side}", "normal", 1.0 - self._clip_factor, frame)
         if self._is_snapped and self._snap_side in ("left", "right"):
-            return self._placement_for_state(f"snap_{self._snap_side}", QRectF(self.frameGeometry()))
-        return self._placement_for_state("normal", QRectF(self.frameGeometry()))
+            return self._placement_for_state(f"snap_{self._snap_side}", frame)
+        return self._placement_for_state("normal", frame)
 
     # ------------------------------------------------------------------
     # 元素淡入淡出动画
@@ -910,10 +1012,7 @@ class FloDotOverlay(QWidget):
                 if self._snap_ball_geo_before_menu:
                     self._menu_target_rect = self._snap_ball_geo_before_menu
                 else:
-                    if self._close_to_snap_side == "left":
-                        target_x = geo.left() - self._diameter // 2 + EDGE_OFFSET
-                    else:
-                        target_x = geo.right() - self._diameter // 2 - EDGE_OFFSET
+                    target_x = self._snap_x(geo, self._close_to_snap_side)
                     target_y = max(
                         geo.top(),
                         min(current_center.y() - self._diameter // 2, geo.bottom() - self._diameter),
@@ -974,6 +1073,8 @@ class FloDotOverlay(QWidget):
     def _on_menu_anim_finished(self):
         self._menu_animating = False
         self._img_menu_from = self._img_menu_to = None
+        # 对齐到动画目标位置：int() 截断在负坐标或浮点误差下可能差 1px，贴边时会表现为空隙。
+        self.move(self._menu_target_rect.x(), self._menu_target_rect.y())
         if not self._menu_open:
             # 展开完成
             self._menu_open = True
@@ -1060,17 +1161,12 @@ class FloDotOverlay(QWidget):
     # ------------------------------------------------------------------
     # 菜单拖拽缩小动画
     # ------------------------------------------------------------------
-    def _start_menu_to_ball_animation(self, from_placement=None):
+    def _start_menu_to_ball_animation(self):
         if self._menu_to_ball_anim.state() == QVariantAnimation.State.Running:
             self._menu_to_ball_anim.stop()
-        if from_placement is None:
-            from_placement = self._image_placement()
         self._menu_to_ball_start_size = (self.width(), self.height())
         self._menu_to_ball_start_radius = self._corner_radius
         self._menu_to_ball_animating = True
-        final_ball_rect = QRect(self.x(), self.y(), self._diameter, self._diameter)
-        self._img_m2b_from = from_placement
-        self._img_m2b_to = self._placement_for_state("normal", QRectF(final_ball_rect))
         self._img_m2b_progress = 0.0
         self._fade_to_ball()
         self._menu_to_ball_anim.setStartValue(0.0)
@@ -1094,7 +1190,6 @@ class FloDotOverlay(QWidget):
 
     def _on_menu_to_ball_anim_finished(self):
         self._menu_to_ball_animating = False
-        self._img_m2b_from = self._img_m2b_to = None
         self.setFixedSize(self._diameter, self._diameter)
         self._corner_radius = float(MIN_RADIUS)
         self._clip_factor = 0.0
@@ -1159,10 +1254,7 @@ class FloDotOverlay(QWidget):
         self._anim_snap_side = side
         self._anim_start_pos = self.frameGeometry().topLeft()
         geo = self._screen_geo()
-        if side == "left":
-            target_x = geo.left() - self._diameter // 2 + EDGE_OFFSET
-        else:
-            target_x = geo.right() - self._diameter // 2 - EDGE_OFFSET
+        target_x = self._snap_x(geo, side)
         target_y = max(geo.top(), min(self._anim_start_pos.y(), geo.bottom() - self._diameter))
         self._anim_target_pos = QPoint(int(target_x), int(target_y))
         target_rect = QRectF(self._anim_target_pos.x(), self._anim_target_pos.y(), self._diameter, self._diameter)
@@ -1235,6 +1327,8 @@ class FloDotOverlay(QWidget):
     def _on_morph_anim_finished(self):
         self._img_morph_from = self._img_morph_to = None
         self._img_morph_progress = 0.0
+        # 动画最后一帧的 int() 截断可能残留 1px 偏差，这里直接对齐到精确目标。
+        self.move(self._anim_target_pos)
         if self._anim_is_snap:
             self._is_snapped = True
             self._snap_side = self._anim_snap_side
@@ -1283,6 +1377,10 @@ class FloDotOverlay(QWidget):
             return
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        try:
+            self._action_foreground_hwnd = int(winactions.get_external_foreground_window() or 0)
+        except Exception:
+            self._action_foreground_hwnd = 0
         if self._menu_animating or self._menu_to_ball_animating:
             return
         if self._menu_open:
@@ -1295,12 +1393,6 @@ class FloDotOverlay(QWidget):
         self._is_dragging = True
         self._drag_start_pos = event.globalPosition().toPoint()
         self._window_start_pos = self.frameGeometry().topLeft()
-        self._drag_snap_rect_value = QRectF(
-            self._window_start_pos.x(),
-            self._window_start_pos.y(),
-            self._diameter,
-            self._diameter,
-        )
         self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
         if self._is_snapped:
             self._drag_from_snap = True
@@ -1315,7 +1407,6 @@ class FloDotOverlay(QWidget):
         if self._menu_open and self._menu_mouse_press and not self._menu_to_ball_animating:
             delta = event.globalPosition().toPoint() - self._menu_press_global
             if delta.manhattanLength() > MENU_DRAG_THRESHOLD:
-                from_placement = self._image_placement()
                 self._menu_dragged = True
                 self._menu_mouse_press = False
                 self._menu_anim.stop()
@@ -1344,7 +1435,7 @@ class FloDotOverlay(QWidget):
                 self._menu_from_snap_side = None
                 self._opened_from_snap_side = None
                 self._snap_ball_geo_before_menu = None
-                self._start_menu_to_ball_animation(from_placement=from_placement)
+                self._start_menu_to_ball_animation()
                 self._update_mask()
                 self.update()
             return
@@ -1360,12 +1451,12 @@ class FloDotOverlay(QWidget):
             delta = event.globalPosition().toPoint() - self._drag_start_pos
             new_pos = self._window_start_pos + delta
             if self._snap_side == "left":
-                target_x = geo.left() - self._diameter // 2 + EDGE_OFFSET
+                target_x = self._snap_x(geo, "left")
                 min_x = target_x
                 max_x = geo.right() - self._diameter
                 new_x = max(min_x, min(new_pos.x(), max_x))
             else:
-                target_x = geo.right() - self._diameter // 2 - EDGE_OFFSET
+                target_x = self._snap_x(geo, "right")
                 min_x = geo.left()
                 max_x = target_x
                 new_x = max(min_x, min(new_pos.x(), max_x))
@@ -1414,7 +1505,7 @@ class FloDotOverlay(QWidget):
                             button = self._buttons[i]
                             if self._button_valid(button):
                                 self.close_menu()
-                                self.actionTriggered.emit(copy.deepcopy(button))
+                                self.actionTriggered.emit(copy.deepcopy(button), int(self._action_foreground_hwnd or 0))
                         break
             return
         if not self._is_dragging:
@@ -1458,19 +1549,16 @@ class FloDotOverlay(QWidget):
         geo = self._current_screen.availableGeometry()
         current_x = self.frameGeometry().x()
         if self._drag_start_snap_side == "left":
-            target_x = geo.left() - self._diameter // 2 + EDGE_OFFSET
+            target_x = self._snap_x(geo, "left")
         else:
-            target_x = geo.right() - self._diameter // 2 - EDGE_OFFSET
+            target_x = self._snap_x(geo, "right")
         dist = abs(current_x - target_x)
-        snap_tolerance = SNAP_DISTANCE + (self._diameter // 2 - EDGE_OFFSET)
+        snap_tolerance = SNAP_DISTANCE + self._diameter // 2
         if dist < snap_tolerance:
             self._start_snap_animation(self._drag_start_snap_side)
             return
         other_side = "right" if self._drag_start_snap_side == "left" else "left"
-        if other_side == "right":
-            other_target_x = geo.right() - self._diameter // 2 - EDGE_OFFSET
-        else:
-            other_target_x = geo.left() - self._diameter // 2 + EDGE_OFFSET
+        other_target_x = self._snap_x(geo, other_side)
         if abs(current_x - other_target_x) < snap_tolerance:
             self._start_snap_animation(other_side)
         elif self._clip_factor > 0:
@@ -1500,9 +1588,30 @@ class FloDotOverlay(QWidget):
         return QPoint(int(x), int(y))
 
     def _update_current_screen(self):
+        """按与窗口重叠面积最大的屏幕判定当前屏幕，并优先与贴边缝对齐的屏幕。
+
+        贴边后窗口有一半在屏幕外，frameGeometry().center() 会正好压在屏幕边界上
+        （甚至被算进相邻屏幕），因此不能只按中心点是否落在屏幕内来判定。
+        """
         self._screens = QApplication.screens()
-        pos = self.frameGeometry().center()
+        if not self._screens:
+            self._current_screen = None
+            return
+        frame = self.frameGeometry()
+        side = self._effective_side() if self._is_snapped else None
+        best = None
+        best_key = None
         for screen in self._screens:
-            if screen.geometry().contains(pos):
-                self._current_screen = screen
-                break
+            inter = screen.geometry().intersected(frame)
+            area = inter.width() * inter.height() if inter.isValid() else 0
+            edge_match = 0
+            if side == "right":
+                edge_match = 1 if frame.x() + self._visible_width() == screen.availableGeometry().right() + 1 else 0
+            elif side == "left":
+                edge_match = 1 if frame.x() + self._diameter // 2 == screen.availableGeometry().left() else 0
+            key = (edge_match, area)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = screen
+        if best is not None:
+            self._current_screen = best

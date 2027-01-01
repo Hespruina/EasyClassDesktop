@@ -38,13 +38,18 @@ button{font-family:inherit;cursor:pointer}
 .page-sub{font-size:12.5px;color:var(--text-muted);margin-top:3px}
 
 .settings-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:20px 22px}
-.setting-item{display:flex;align-items:center;justify-content:space-between;gap:22px}
+.setting-item{display:flex;align-items:center;justify-content:space-between;gap:22px;padding:6px 8px;border-radius:var(--r);transition:box-shadow .3s ease,background .3s ease}
+.setting-item.sub{padding-left:22px}
+.setting-item.guide-highlight{box-shadow:0 0 0 2px var(--accent),0 0 0 6px rgba(69,243,255,.18);background:var(--accent-tint);animation:guide-pulse 1.1s ease-in-out infinite}
+@keyframes guide-pulse{0%,100%{box-shadow:0 0 0 2px var(--accent),0 0 0 6px rgba(69,243,255,.16)}50%{box-shadow:0 0 0 2px var(--accent),0 0 0 10px rgba(69,243,255,.06)}}
 .setting-info{min-width:0}
 .setting-label{font-size:14.5px;font-weight:600;line-height:1.4}
+.setting-item.sub .setting-label{font-size:14px;color:var(--text)}
 .setting-desc{font-size:12.5px;color:var(--text-muted);margin-top:6px;line-height:1.65}
-.setting-hint{display:none;font-size:12px;color:var(--warning);margin-top:8px}
+.setting-hint{display:none;font-size:12px;color:var(--warning);margin-top:8px;line-height:1.6}
 .setting-hint.show{display:block}
-.setting-divider{height:1px;background:var(--border);margin:18px 0}
+.setting-hint code{font-family:var(--font-mono);color:var(--text)}
+.setting-divider{height:1px;background:var(--border);margin:14px 0}
 
 /* 滑块开关：与 randamer 同款结构（.slider + input:checked） */
 .switch{position:relative;display:inline-block;width:60px;height:34px;flex-shrink:0}
@@ -81,7 +86,7 @@ button{font-family:inherit;cursor:pointer}
   </div>
 
   <section class="settings-card">
-    <div class="setting-item">
+    <div class="setting-item" id="autostartRow">
       <div class="setting-info">
         <div class="setting-label">开机自动启动</div>
         <div class="setting-desc">开机后在后台静默运行 EasyClass 服务，不弹出主窗口。关闭仅取消下次开机自启，不会结束当前正在运行的后台服务。</div>
@@ -89,6 +94,17 @@ button{font-family:inherit;cursor:pointer}
       </div>
       <label class="switch disabled" id="switchWrap" title="开机自动启动">
         <input type="checkbox" id="autostartSwitch" aria-label="开机自动启动" disabled>
+        <span class="slider round"></span>
+      </label>
+    </div>
+    <div class="setting-item sub" id="adminRow">
+      <div class="setting-info">
+        <div class="setting-label">以管理员权限自启动</div>
+        <div class="setting-desc">开机时以管理员身份（计划任务·最高权限）启动 EasyClass，登录后不弹 UAC。开启/关闭本项会申请一次管理员权限；开启后替代普通开机自启动，关闭后恢复普通自启动。</div>
+        <div class="setting-hint" id="uacTip">当前系统 UAC 设置为不提示，提权时不会弹出确认框。</div>
+      </div>
+      <label class="switch disabled" id="adminWrap" title="以管理员权限自启动">
+        <input type="checkbox" id="adminAutostartSwitch" aria-label="以管理员权限自启动" disabled>
         <span class="slider round"></span>
       </label>
     </div>
@@ -111,16 +127,18 @@ button{font-family:inherit;cursor:pointer}
 <script>
 (function(){
   const $ = (id) => document.getElementById(id);
+  let state = {supported:false, enabled:false, admin_enabled:false, uac_prompt_disabled:false};
   let supported = false;
   let busy = false;
   let autoBusy = false;
+  let guideActive = false;
 
   function toast(text, kind){
     const el = document.createElement('div');
     el.className = 'toast ' + (kind || '');
     el.textContent = text;
     $('toastWrap').appendChild(el);
-    setTimeout(() => { el.style.opacity = '0'; el.style.transition='opacity .25s'; setTimeout(()=>el.remove(), 260); }, 3200);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition='opacity .25s'; setTimeout(()=>el.remove(), 260); }, 3600);
   }
   async function api(path, options){
     const res = await fetch(path, Object.assign({credentials:'same-origin'}, options || {}));
@@ -129,19 +147,36 @@ button{font-family:inherit;cursor:pointer}
     return {ok: res.ok, status: res.status, data};
   }
 
-  function render(state){
-    supported = !!(state && state.supported);
-    const sw = $('autostartSwitch');
-    sw.checked = !!(state && state.enabled);
-    const disabled = !supported || busy;
-    sw.disabled = disabled;
-    $('switchWrap').classList.toggle('disabled', disabled);
+  function render(s){
+    state = Object.assign({}, state, s || {});
+    supported = !!state.supported;
+    const on = !!(state.enabled || state.admin_enabled);
+    const mainSw = $('autostartSwitch');
+    const adminSw = $('adminAutostartSwitch');
+    mainSw.checked = on;
+    adminSw.checked = !!state.admin_enabled;
+    const mainDisabled = !supported || busy;
+    const adminDisabled = !supported || busy || !on;
+    mainSw.disabled = mainDisabled;
+    adminSw.disabled = adminDisabled;
+    $('switchWrap').classList.toggle('disabled', mainDisabled);
+    $('adminWrap').classList.toggle('disabled', adminDisabled);
     $('unsupportedHint').classList.toggle('show', !supported);
+    $('uacTip').classList.toggle('show', supported && !!state.uac_prompt_disabled);
   }
 
-  function renderAuto(state){
+  function setBusyVisual(value){
+    busy = !!value;
+    const on = !!($('autostartSwitch').checked || $('adminAutostartSwitch').checked);
+    $('autostartSwitch').disabled = !supported || busy;
+    $('adminAutostartSwitch').disabled = !supported || busy || !on;
+    $('switchWrap').classList.toggle('disabled', !supported || busy);
+    $('adminWrap').classList.toggle('disabled', !supported || busy || !on);
+  }
+
+  function renderAuto(s){
     const sw = $('autoUpdateSwitch');
-    sw.checked = !!(state && state.enabled);
+    sw.checked = !!(s && s.enabled);
     sw.disabled = autoBusy;
     $('autoUpdateWrap').classList.toggle('disabled', autoBusy);
   }
@@ -162,30 +197,56 @@ button{font-family:inherit;cursor:pointer}
     } catch(e) { toast('读取设置失败', 'err'); }
   }
 
-  async function onToggle(){
-    const sw = $('autostartSwitch');
-    const want = sw.checked;
-    if(!supported || busy){ sw.checked = !want; return; }
-    busy = true;
-    render({supported: supported, enabled: want});
+  async function saveSettings(body, okText){
+    if(busy) return;
+    setBusyVisual(true);
     try {
       const r = await api('/api/launcher/settings/autostart', {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({enabled: want})
+        body: JSON.stringify(body)
       });
+      busy = false;
       if(r.ok && r.data && r.data.ok){
-        busy = false;
         render(r.data);
-        toast(want ? '已开启开机自动启动' : '已关闭开机自动启动', 'ok');
+        toast(okText, 'ok');
       } else {
-        busy = false;
-        render({supported: supported, enabled: !want});
+        render(state);
         toast((r.data && r.data.error) || '保存失败', 'err');
       }
     } catch(e) {
       busy = false;
-      render({supported: supported, enabled: !want});
+      render(state);
       toast('保存失败', 'err');
+    }
+  }
+
+  async function onMainToggle(){
+    const sw = $('autostartSwitch');
+    const want = sw.checked;
+    if(!supported || busy){ render(state); return; }
+    const wantAdmin = want ? !!$('adminAutostartSwitch').checked : false;
+    if(!want){
+      await saveSettings({enabled:false, admin:false}, '已关闭开机自动启动');
+    } else if(wantAdmin){
+      await saveSettings({enabled:true, admin:true}, '已开启开机自动启动（管理员权限）');
+    } else {
+      await saveSettings({enabled:true, admin:false}, '已开启开机自动启动');
+    }
+  }
+
+  async function onAdminToggle(){
+    const sw = $('adminAutostartSwitch');
+    const want = sw.checked;
+    if(!supported || busy){ render(state); return; }
+    if(want && !$('autostartSwitch').checked){
+      render(state);
+      toast('请先开启“开机自动启动”', 'err');
+      return;
+    }
+    if(want){
+      await saveSettings({enabled:true, admin:true}, '已开启“以管理员权限自启动”');
+    } else {
+      await saveSettings({enabled:true, admin:false}, '已关闭“以管理员权限自启动”，恢复普通开机自启动');
     }
   }
 
@@ -215,10 +276,29 @@ button{font-family:inherit;cursor:pointer}
     }
   }
 
-  $('autostartSwitch').addEventListener('change', onToggle);
+  async function pollGuide(){
+    try {
+      const r = await api('/api/launcher/settings/guide');
+      if(!r.ok || !r.data) return;
+      const active = !!r.data.highlight && Number(r.data.until || 0) > Date.now() / 1000;
+      const row = $('adminRow');
+      if(active && !guideActive){
+        row.classList.add('guide-highlight');
+        try { row.scrollIntoView({block:'center', behavior:'smooth'}); } catch(e) { row.scrollIntoView(); }
+      } else if(!active && guideActive){
+        row.classList.remove('guide-highlight');
+      }
+      guideActive = active;
+    } catch(e) { /* ignore */ }
+  }
+
+  $('autostartSwitch').addEventListener('change', onMainToggle);
+  $('adminAutostartSwitch').addEventListener('change', onAdminToggle);
   $('autoUpdateSwitch').addEventListener('change', onToggleAutoUpdate);
   load();
   loadAutoUpdate();
+  pollGuide();
+  setInterval(pollGuide, 500);
 })();
 </script>
 </body>

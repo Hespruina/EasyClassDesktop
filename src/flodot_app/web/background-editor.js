@@ -11,8 +11,6 @@
     els: {},
     view: { zoom: 1, panX: 0, panY: 0 },
     selected: 'normal',
-    snapSide: 'right',
-    snapInit: false,
     img: { src: null, w: 0, h: 0, status: 'idle', token: 0 },
     uploading: false,
     lastAsset: undefined,
@@ -21,8 +19,10 @@
     mounted: false
   };
 
-  function snapStateName() {
-    return BG.snapSide === 'left' ? 'snap_left' : 'snap_right';
+  // 贴边后只显示半个圆：左贴边裁掉左半圆、右贴边裁掉右半圆，与运行时的裁剪宽度 d // 2 一致
+  function snapVisibleWidth(d) {
+    const n = Math.max(1, Number(d) || 1);
+    return n - Math.floor(n / 2);
   }
   function stateDisplayName(name) {
     if (name === 'normal') return '常规形态';
@@ -68,20 +68,21 @@
     const draft = FD.store.draft;
     const exp = computeRect('expanded');
     const normal = computeRect('normal');
-    const snap = computeRect('snap_right');
-    const PAD = 38, GAP = 96;
+    const snap = computeRect('snap_left');
+    const snapW = snapVisibleWidth(snap.w);
+    const PAD = 38, GAP = 64;
     const maxH = Math.max(exp.h, normal.h);
     const normalLeft = PAD;
     const expLeft = normalLeft + normal.w + GAP;
-    const snapLeft = expLeft + exp.w + GAP;
+    const snapLeftLeft = expLeft + exp.w + GAP;
+    const snapRightLeft = snapLeftLeft + snapW + GAP;
     const normalTop = PAD + Math.max(0, Math.round((maxH - normal.h) / 2));
     const snapTop = PAD + Math.max(0, Math.round((maxH - snap.h) / 2));
-    const snapPos = { left: snapLeft, top: snapTop, w: snap.w, h: snap.h };
     return {
       normal: { left: normalLeft, top: normalTop, w: normal.w, h: normal.h },
       expanded: { left: expLeft, top: PAD, w: exp.w, h: exp.h },
-      snap_left: snapPos,
-      snap_right: snapPos
+      snap_left: { left: snapLeftLeft, top: snapTop, w: snapW, h: snap.h },
+      snap_right: { left: snapRightLeft, top: snapTop, w: snapW, h: snap.h }
     };
   }
   function metrics(name) {
@@ -92,7 +93,10 @@
     const scale = U.clamp(Number(st.scale) || 1, 0.1, 5);
     const cover = Math.max(rect.w / w, rect.h / h) * scale;
     const drawW = w * cover, drawH = h * cover;
-    const cx = rect.w / 2 + (Number(st.offset_x) || 0);
+    // 贴边预览只画可见的半圆，坐标原点在半月形的左上角；背景图仍按完整圆形（rect）定位，
+    // 与运行时的贴边图像放置保持一致。左贴边保留圆的右半边，完整圆原点在预览框左侧 -d/2 处。
+    const originX = name === 'snap_left' ? -Math.floor(rect.w / 2) : 0;
+    const cx = originX + rect.w / 2 + (Number(st.offset_x) || 0);
     const cy = rect.h / 2 + (Number(st.offset_y) || 0);
     return {
       rect: rect, drawW: drawW, drawH: drawH,
@@ -100,6 +104,12 @@
       scale: scale,
       radius: name === 'expanded' ? Math.min(MENU_RADIUS, rect.w / 2, rect.h / 2) : rect.w / 2
     };
+  }
+  // 贴边形态用真实半圆裁剪：左贴边显示右半圆（平直边在左），右贴边显示左半圆（平直边在右）
+  function clipRadiusCss(name, radius) {
+    if (name === 'snap_left') return '0 9999px 9999px 0';
+    if (name === 'snap_right') return '9999px 0 0 9999px';
+    return radius + 'px';
   }
 
   /* ---------------- 图片加载 ---------------- */
@@ -132,7 +142,7 @@
     const op = U.clamp(Number(bg.opacity), 0, 1);
     const color = U.cssColor(bg.color, '#1E90FF');
     const src = BG.img.src;
-    const radius = m.radius + 'px';
+    const radius = clipRadiusCss(name, m.radius);
     const imgStyle = 'left:' + m.left + 'px;top:' + m.top + 'px;width:' + m.drawW + 'px;height:' + m.drawH + 'px';
     const ghostOp = Math.max(0.06, op * 0.25);
     const handles = [
@@ -177,7 +187,7 @@
     if (!asset) {
       h += '<div class="bg-empty">' +
         '<div class="bg-empty-title">尚未选择背景图片</div>' +
-        '<div class="bg-empty-hint">支持 PNG / JPG / WEBP / GIF / BMP。选择图片后可在画布中分别调整「常规形态」「展开形态」与「贴边形态（左/右贴边）」的偏移与缩放。</div>' +
+        '<div class="bg-empty-hint">支持 PNG / JPG / WEBP / GIF / BMP。选择图片后可在画布中分别调整「常规形态」「展开形态」「左贴边」「右贴边」的偏移与缩放。</div>' +
         '<button type="button" class="btn btn-primary' + (BG.uploading ? ' loading' : '') + '" data-bg-act="choose" ' + (BG.uploading ? 'disabled' : '') + '><span class="spinner"></span><span class="btn-label">选择图片</span></button>' +
       '</div>';
       return h;
@@ -197,22 +207,18 @@
       '</div>';
       return h;
     }
-    const snapName = snapStateName();
     const sel = stateOf(BG.selected);
     h += '<div class="bg-subbar">' +
       '<span>点击示例切换编辑对象；拖动图片移动，拖动四角手柄缩放</span>' +
-      '<span class="inline-ctl"><span>贴边朝向</span><span class="segmented">' +
-        '<button type="button" class="' + (BG.snapSide === 'left' ? 'active' : '') + '" data-bg-act="snap-side" data-side="left">左贴边</button>' +
-        '<button type="button" class="' + (BG.snapSide === 'right' ? 'active' : '') + '" data-bg-act="snap-side" data-side="right">右贴边</button>' +
-      '</span></span>' +
     '</div>';
     h += '<div class="bg-viewport" data-bg-viewport="1">' +
       '<div class="bg-captions">' +
         '<span class="bg-caption ' + (BG.selected === 'normal' ? 'selected' : '') + '" data-bg-caption="normal">常规形态 · ⌀' + draft.ball.diameter + '</span>' +
         '<span class="bg-caption ' + (BG.selected === 'expanded' ? 'selected' : '') + '" data-bg-caption="expanded">展开形态 · ' + draft.menu.width + '×' + draft.menu.height + '</span>' +
-        '<span class="bg-caption ' + (BG.selected === snapName ? 'selected' : '') + '" data-bg-caption="' + snapName + '">贴边形态（' + (BG.snapSide === 'left' ? '左贴边' : '右贴边') + '） · ⌀' + draft.ball.diameter + '</span>' +
+        '<span class="bg-caption ' + (BG.selected === 'snap_left' ? 'selected' : '') + '" data-bg-caption="snap_left">左贴边 · ⌀' + draft.ball.diameter + '</span>' +
+        '<span class="bg-caption ' + (BG.selected === 'snap_right' ? 'selected' : '') + '" data-bg-caption="snap_right">右贴边 · ⌀' + draft.ball.diameter + '</span>' +
       '</div>' +
-      '<div class="bg-scene" data-bg-scene="1">' + sampleHtml('normal') + sampleHtml('expanded') + sampleHtml(snapName) + '</div>' +
+      '<div class="bg-scene" data-bg-scene="1">' + STATE_NAMES.map(sampleHtml).join('') + '</div>' +
     '</div>';
     h += '<div class="bg-controls">' +
       '<div class="bg-state-ctl">' +
@@ -276,7 +282,6 @@
     if (scaleLabel) scaleLabel.textContent = fmtScale(s.scale);
     const nameEl = BG.root.querySelector('[data-bg-sel-name]');
     if (nameEl) nameEl.textContent = stateDisplayName(sel);
-    const snapName = snapStateName();
     BG.root.querySelectorAll('.bg-sample').forEach(function (sample) {
       sample.classList.toggle('is-selected', sample.getAttribute('data-bg-sample') === sel);
     });
@@ -286,8 +291,6 @@
     BG.root.querySelectorAll('.bg-readout-row').forEach(function (row) {
       row.classList.toggle('selected', row.getAttribute('data-bg-row') === sel);
     });
-    const snapCaption = BG.root.querySelector('[data-bg-caption="' + snapName + '"]');
-    if (snapCaption) snapCaption.classList.toggle('selected', sel === snapName);
   }
 
   function applySampleStyles(name) {
@@ -315,7 +318,7 @@
   }
 
   function applyAllSamples() {
-    ['normal', 'expanded', snapStateName()].forEach(applySampleStyles);
+    STATE_NAMES.forEach(applySampleStyles);
   }
 
   /* ---------------- 视图缩放 / 平移 ---------------- */
@@ -378,8 +381,8 @@
     const st = stateOf(stateName);
     const rect = sample.getBoundingClientRect();
     const zoom = BG.view.zoom;
-    const centerClientX = rect.left + (m.rect.w / 2 + (Number(st.offset_x) || 0)) * zoom;
-    const centerClientY = rect.top + (m.rect.h / 2 + (Number(st.offset_y) || 0)) * zoom;
+    const centerClientX = rect.left + m.cx * zoom;
+    const centerClientY = rect.top + m.cy * zoom;
     const startDist = Math.max(1, Math.hypot(e.clientX - centerClientX, e.clientY - centerClientY));
     BG.drag = {
       type: 'scale', stateName: stateName, dir: dir,
@@ -565,13 +568,6 @@
       updateViewDom();
       return;
     }
-    if (act === 'snap-side') {
-      const side = btn.getAttribute('data-side') === 'left' ? 'left' : 'right';
-      BG.snapSide = side;
-      BG.selected = snapStateName();
-      renderAll();
-      return;
-    }
     if (act === 'reset-state') {
       const s = stateOf(BG.selected);
       s.offset_x = 0; s.offset_y = 0; s.scale = 1.0;
@@ -608,13 +604,7 @@
     const draft = FD.store.draft;
     if (!draft) return;
     const image = draft.background.image = draft.background.image || {};
-    if (!BG.snapInit) {
-      BG.snapInit = true;
-      BG.snapSide = (draft.ball && draft.ball.snap_side === 'left') ? 'left' : 'right';
-    }
-    if (BG.selected !== 'normal' && BG.selected !== 'expanded' && BG.selected !== snapStateName()) {
-      BG.selected = 'normal';
-    }
+    if (STATE_NAMES.indexOf(BG.selected) < 0) BG.selected = 'normal';
     const asset = image.asset || null;
     if (!asset) {
       BG.img = { src: null, w: 0, h: 0, status: 'idle', token: BG.img.token + 1 };
@@ -627,10 +617,8 @@
   }
 
   function resetAll() {
-    BG.snapInit = false;
     BG.lastAsset = undefined;
     BG.selected = 'normal';
-    BG.snapSide = 'right';
     BG.view = { zoom: 1, panX: 0, panY: 0 };
     refresh();
   }

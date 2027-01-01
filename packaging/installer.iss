@@ -66,6 +66,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: no
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassLauncher.exe /T"; Flags: runhidden; RunOnceId: "KillLauncher"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassAdministratorTool.exe /T"; Flags: runhidden; RunOnceId: "KillAdministratorTool"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassPackageManager.exe /T"; Flags: runhidden; RunOnceId: "KillPackageManager"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassWebview.exe /T"; Flags: runhidden; RunOnceId: "KillWebview"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyClassWidgets.exe /T"; Flags: runhidden; RunOnceId: "KillWidgets"
@@ -89,6 +90,8 @@ Type: filesandordirs; Name: "{app}"
 const
   AutostartRunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   AutostartValueName = 'EasyClassDesktop';
+  AdminTaskName = 'EasyClassDesktopAdmin';
+  UacPolicyKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System';
 
 var
   AutostartFirstPage: TInputOptionWizardPage;
@@ -102,6 +105,66 @@ end;
 function AutostartCommand(): String;
 begin
   Result := '"' + AutostartExePath() + '" --daemon';
+end;
+
+function AdminToolExePath(): String;
+begin
+  Result := ExpandConstant('{app}\EasyClassAdministratorTool\EasyClassAdministratorTool.exe');
+end;
+
+function UacPromptDisabled(): Boolean;
+var
+  Value: DWORD;
+begin
+  Result := False;
+  if RegQueryDWordValue(HKLM, UacPolicyKey, 'EnableLUA', Value) and (Value = 0) then
+    Result := True;
+  if RegQueryDWordValue(HKLM, UacPolicyKey, 'ConsentPromptBehaviorAdmin', Value) and (Value = 0) then
+    Result := True;
+end;
+
+function IsAdminAutostartInstalled(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := False;
+  if not FileExists(ExpandConstant('{sys}\schtasks.exe')) then
+    Exit;
+  if Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN ' + AdminTaskName,
+          '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := ResultCode = 0;
+end;
+
+function InstallAdminAutostart(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := False;
+  if not FileExists(AdminToolExePath()) then
+    Exit;
+  if ShellExec('runas', AdminToolExePath(),
+               '--install-autostart --launcher-exe "' + AutostartExePath() + '"',
+               ExtractFileDir(AdminToolExePath()), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := (ResultCode = 0) and IsAdminAutostartInstalled();
+end;
+
+function RemoveAdminAutostart(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  if not IsAdminAutostartInstalled() then
+    Exit;
+  if not FileExists(AdminToolExePath()) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  if ShellExec('runas', AdminToolExePath(), '--uninstall-autostart',
+               ExtractFileDir(AdminToolExePath()), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := (ResultCode = 0) or (not IsAdminAutostartInstalled())
+  else
+    Result := not IsAdminAutostartInstalled();
 end;
 
 function ExeFromCommand(const Command: String): String;
@@ -243,6 +306,24 @@ begin
     Normalized := NormalizeInstallDir(WizardForm.DirEdit.Text);
     if CompareText(Normalized, WizardForm.DirEdit.Text) <> 0 then
       WizardForm.DirEdit.Text := Normalized;
+  end;
+  if CurPageID = AutostartFirstPage.ID then
+  begin
+    if AutostartFirstPage.Values[1] and (not AutostartFirstPage.Values[0]) then
+    begin
+      MsgBox('“以管理员权限自启动”需要同时勾选“开机自动启动”。', mbInformation, MB_OK);
+      AutostartFirstPage.Values[1] := False;
+      Result := False;
+    end;
+  end
+  else if CurPageID = AutostartUpgradePage.ID then
+  begin
+    if AutostartUpgradePage.Values[1] and (not AutostartUpgradePage.Values[0]) then
+    begin
+      MsgBox('“以管理员权限自启动”需要同时勾选“开机自动启动”。', mbInformation, MB_OK);
+      AutostartUpgradePage.Values[1] := False;
+      Result := False;
+    end;
   end;
 end;
 
@@ -405,28 +486,46 @@ begin
 end;
 
 procedure InitializeWizard();
+var
+  UacTip: String;
 begin
-  // 首次安装：是/否单选，默认「是」
+  if UacPromptDisabled() then
+    UacTip := #13#10 + '注意：当前系统 UAC 设置为不提示，提权时不会弹出确认框。'
+  else
+    UacTip := '';
+
+  // 首次安装：复选框，默认仅勾选普通开机自启动
   // 锚点用 wpSelectDir（插入其后）：组件页与程序组页被跳过，实际显示在「附加任务」页之前
   AutostartFirstPage := CreateInputOptionPage(
     wpSelectDir,
     '开机自动启动',
     '是否开机自动启动 EasyClass 后台服务？',
-    '开机后在后台静默运行 EasyClass 服务，不弹出主窗口。安装后可在应用中心左下角的设置中更改。',
-    True, False);
-  AutostartFirstPage.Add('是，开机自动启动 EasyClass 后台服务');
-  AutostartFirstPage.Add('否，暂不开启');
-  AutostartFirstPage.SelectedValueIndex := 0;
+    '开机后在后台静默运行 EasyClass 服务，不弹出主窗口。“以管理员权限自启动”需要先勾选“开机自动启动”，安装结束前会申请一次 UAC 创建计划任务。安装后可在应用中心左下角的设置中更改。' + UacTip,
+    False, False);
+  AutostartFirstPage.Add('开机自动启动 EasyClass 后台服务');
+  AutostartFirstPage.Add('以管理员权限自启动（需先勾选上一项）');
+  AutostartFirstPage.Values[0] := True;
+  AutostartFirstPage.Values[1] := False;
 
-  // 覆盖安装 / 升级：复选框，初值按当前自启动状态（路径一致才算开启）
+  // 覆盖安装 / 升级：两个复选框，初值按当前自启动状态
   AutostartUpgradePage := CreateInputOptionPage(
     wpSelectDir,
     '开机自动启动',
     'EasyClass 后台服务',
-    '检测到已安装的 EasyClass。以下选项已按当前自启动状态预选，安装后可在应用中心左下角的设置中更改。',
+    '检测到已安装的 EasyClass。以下选项已按当前自启动状态预选，安装后可在应用中心左下角的设置中更改。“以管理员权限自启动”需要同时勾选“开机自动启动”。' + UacTip,
     False, False);
   AutostartUpgradePage.Add('开机自动启动 EasyClass 后台服务');
-  AutostartUpgradePage.Values[0] := IsUpgradeAutostartEnabled();
+  AutostartUpgradePage.Add('以管理员权限自启动（需先勾选上一项）');
+  if IsAdminAutostartInstalled() then
+  begin
+    AutostartUpgradePage.Values[0] := True;
+    AutostartUpgradePage.Values[1] := True;
+  end
+  else
+  begin
+    AutostartUpgradePage.Values[0] := IsUpgradeAutostartEnabled();
+    AutostartUpgradePage.Values[1] := False;
+  end;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -441,26 +540,81 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AutostartEnabled: Boolean;
+  MainAutostart, AdminAutostart, HadAdminTask: Boolean;
 begin
   if CurStep = ssPostInstall then
   begin
+    HadAdminTask := IsAdminAutostartInstalled();
     if WizardSilent then
-      AutostartEnabled := True
+    begin
+      if IsUpgradeInstall() then
+      begin
+        // 静默升级保持原有状态
+        MainAutostart := IsUpgradeAutostartEnabled() or HadAdminTask;
+        AdminAutostart := HadAdminTask;
+      end
+      else
+      begin
+        // 静默首次安装：默认普通自启，不主动弹 UAC
+        MainAutostart := True;
+        AdminAutostart := False;
+      end;
+    end
     else if IsUpgradeInstall() then
-      AutostartEnabled := AutostartUpgradePage.Values[0]
+    begin
+      MainAutostart := AutostartUpgradePage.Values[0];
+      AdminAutostart := MainAutostart and AutostartUpgradePage.Values[1];
+    end
     else
-      AutostartEnabled := AutostartFirstPage.SelectedValueIndex = 0;
+    begin
+      MainAutostart := AutostartFirstPage.Values[0];
+      AdminAutostart := MainAutostart and AutostartFirstPage.Values[1];
+    end;
 
-    if AutostartEnabled then
-      RegWriteStringValue(HKCU, AutostartRunKey, AutostartValueName, AutostartCommand())
+    if MainAutostart and AdminAutostart then
+    begin
+      if InstallAdminAutostart() then
+      begin
+        RegDeleteValue(HKCU, AutostartRunKey, AutostartValueName);
+      end
+      else if IsAdminAutostartInstalled() then
+      begin
+        // 原有管理员任务仍在（例如升级时取消 UAC），不写入普通 Run，避免双重自启动
+        if not WizardSilent then
+          MsgBox('未能重建管理员自启计划任务（可能取消了 UAC 授权）。原有计划任务仍然保留，EasyClass 仍会以管理员权限自启动。', mbInformation, MB_OK);
+      end
+      else
+      begin
+        // 回退普通自启
+        RegWriteStringValue(HKCU, AutostartRunKey, AutostartValueName, AutostartCommand());
+        if not WizardSilent then
+          MsgBox('未能创建管理员自启计划任务（可能取消了 UAC 授权）。已回退为普通开机自启动。', mbInformation, MB_OK);
+      end;
+    end
     else
-      RegDeleteValue(HKCU, AutostartRunKey, AutostartValueName);
+    begin
+      if MainAutostart then
+        RegWriteStringValue(HKCU, AutostartRunKey, AutostartValueName, AutostartCommand())
+      else
+        RegDeleteValue(HKCU, AutostartRunKey, AutostartValueName);
+      if HadAdminTask then
+      begin
+        if not RemoveAdminAutostart() then
+          MsgBox('未能移除原有的管理员自启计划任务 ' + AdminTaskName + '，请稍后打开“任务计划程序”手动删除。', mbError, MB_OK);
+      end;
+    end;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
+    if IsAdminAutostartInstalled() then
+    begin
+      if not RemoveAdminAutostart() then
+        MsgBox('未能移除管理员自启计划任务 ' + AdminTaskName + '。请打开“任务计划程序”手动删除该任务。', mbError, MB_OK);
+    end;
     RegDeleteValue(HKCU, AutostartRunKey, AutostartValueName);
+  end;
 end;

@@ -5,10 +5,11 @@ import threading
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QFontDatabase
-from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from easyclass_sdk import ipc, launcher, paths
 
+from . import actions as actions_mod
 from . import config as config_mod
 from .overlay import FloDotOverlay
 from .reveal import RevealWindow
@@ -23,6 +24,7 @@ class FloDotController(QObject):
 
     notifyRequested = Signal(str)
     revealRequested = Signal(str, dict)
+    confirmRequested = Signal(str, object)
 
     def __init__(self, app: QApplication, tray: QSystemTrayIcon):
         super().__init__()
@@ -31,6 +33,7 @@ class FloDotController(QObject):
         self._save_lock = threading.Lock()
         self.notifyRequested.connect(self._notify_main, Qt.ConnectionType.QueuedConnection)
         self.revealRequested.connect(self._show_reveal_main, Qt.ConnectionType.QueuedConnection)
+        self.confirmRequested.connect(self._confirm_main, Qt.ConnectionType.QueuedConnection)
         self._reveal = None
 
         self.config, needs_init = config_mod.load_config()
@@ -106,6 +109,45 @@ class FloDotController(QObject):
             self.tray.showMessage("易点", str(message), QSystemTrayIcon.Information, 5000)
         except Exception:
             log.exception("显示易点托盘通知失败")
+
+    def _confirm_main(self, kind: str, holder: dict) -> None:
+        """主线程显示关机/重启确认弹窗，结果写入 holder。"""
+        try:
+            is_shutdown = kind == "shutdown"
+            box = QMessageBox()
+            box.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+            box.setWindowModality(Qt.WindowModality.ApplicationModal)
+            box.setWindowTitle("确认关机" if is_shutdown else "确认重启")
+            box.setText("将立即关机，未保存的内容可能丢失。" if is_shutdown else "将立即重启，未保存的内容可能丢失。")
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setStyleSheet(
+                "QMessageBox{background:#161d24;color:#e7edf3;}"
+                "QMessageBox QLabel{color:#e7edf3;background:transparent;font-size:14px;}"
+                "QPushButton{background:#232e39;color:#e7edf3;border:1px solid #3b4854;"
+                "border-radius:6px;padding:6px 16px;min-width:72px;}"
+                "QPushButton:hover{border-color:#45f3ff;}"
+                "QPushButton:default{border-color:#45f3ff;background:#0d3a42;color:#45f3ff;}"
+            )
+            cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            confirm_btn = box.addButton("确认关机" if is_shutdown else "确认重启", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(cancel_btn)
+            box.setEscapeButton(cancel_btn)
+            box.exec()
+            holder["ok"] = box.clickedButton() is confirm_btn
+        except Exception:
+            log.exception("显示确认弹窗失败")
+            holder["ok"] = False
+        finally:
+            ev = holder.get("event")
+            if ev is not None:
+                ev.set()
+
+    def _request_confirm(self, kind: str) -> bool:
+        holder = {"event": threading.Event(), "ok": False}
+        self.confirmRequested.emit(kind, holder)
+        if not holder["event"].wait(600.0):
+            return False
+        return bool(holder.get("ok"))
 
     def _reveal_window(self) -> RevealWindow:
         if self._reveal is None:
@@ -255,7 +297,7 @@ class FloDotController(QObject):
     # ------------------------------------------------------------------
     # 按钮动作（后台线程执行）
     # ------------------------------------------------------------------
-    def _on_action_triggered(self, button: dict) -> None:
+    def _on_action_triggered(self, button: dict, foreground_hwnd: int = 0) -> None:
         button = copy.deepcopy(button or {})
         action = button.get("action") or {}
         atype = action.get("type")
@@ -278,6 +320,19 @@ class FloDotController(QObject):
                 target=self._run_shortcut,
                 args=(button,),
                 name="flodot-shortcut",
+                daemon=True,
+            ).start()
+            return
+        if atype in ("run", "system"):
+            threading.Thread(
+                target=actions_mod.execute_click,
+                args=(
+                    button,
+                    int(foreground_hwnd or 0),
+                    lambda message: self.notifyRequested.emit(str(message)),
+                    self._request_confirm,
+                ),
+                name=f"flodot-{atype}",
                 daemon=True,
             ).start()
 

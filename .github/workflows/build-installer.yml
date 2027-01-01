@@ -161,6 +161,8 @@ jobs:
             entry: EasyCore.py
           - app: EasyClassLauncher
             entry: EasyClassLauncher.py
+          - app: EasyClassAdministratorTool
+            entry: EasyClassAdministratorTool.py
           - app: EasyClassWebview
             entry: EasyClassWebview.py
           - app: EasyClassWidgets
@@ -286,6 +288,7 @@ jobs:
           $localMap = @{
             'EasyCore'                = @('src/easycore_local', 'src/localdata_core', 'resources')
             'EasyClassLauncher'       = @('src/launcher', 'resources')
+            'EasyClassAdministratorTool' = @('src/administrator_tool', 'resources')
             'EasyClassWebview'        = @('src/webview_service', 'resources')
             'EasyClassWidgets'        = @('src/widgets_service', 'resources')
             'EasyClassPackageManager' = @('src/packagemanager', 'resources')
@@ -447,6 +450,7 @@ jobs:
           $apps = @(
             "EasyCore",
             "EasyClassLauncher",
+            "EasyClassAdministratorTool",
             "EasyClassWebview",
             "EasyClassWidgets",
             "EasyClassPackageManager",

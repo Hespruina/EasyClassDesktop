@@ -51,6 +51,10 @@ def asset_path(asset):
 
 def load_pixmap_from_path(path) -> object:
     try:
+        if str(path).lower().endswith(".svg"):
+            svg_pm = load_svg_pixmap(path)
+            if svg_pm is not None:
+                return svg_pm
         pm = QPixmap(str(path))
         if pm.isNull():
             log.warning("FloDot 图片加载失败: %s", path)
@@ -58,6 +62,30 @@ def load_pixmap_from_path(path) -> object:
         return pm
     except Exception as exc:
         log.warning("FloDot 图片加载异常 %s: %s", path, exc)
+        return None
+
+
+def load_svg_pixmap(path, size: int = 64):
+    """用 QSvgRenderer 将 SVG 渲染为指定尺寸的透明底 QPixmap。"""
+    try:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage, QPainter
+        from PySide6.QtSvg import QSvgRenderer
+    except Exception as exc:  # noqa: BLE001
+        log.warning("无法加载 SVG 渲染器: %s", exc)
+        return None
+    try:
+        renderer = QSvgRenderer(str(path))
+        if not renderer.isValid():
+            return None
+        image = QImage(int(size), int(size), QImage.Format.Format_ARGB32)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        renderer.render(painter)
+        painter.end()
+        return QPixmap.fromImage(image)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SVG 渲染失败 %s: %s", path, exc)
         return None
 
 

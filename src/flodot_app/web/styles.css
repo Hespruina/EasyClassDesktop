@@ -340,7 +340,7 @@ input[type="color"]::-webkit-color-swatch{border:none;border-radius:2px}
 }
 .bg-viewport.panning{cursor:grabbing}
 .bg-scene{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0;will-change:transform}
-.bg-captions{position:absolute;left:10px;right:10px;top:8px;display:flex;justify-content:space-between;gap:8px;pointer-events:none;z-index:8}
+.bg-captions{position:absolute;left:10px;right:10px;top:8px;display:flex;justify-content:space-between;gap:8px;row-gap:4px;flex-wrap:wrap;pointer-events:none;z-index:8}
 .bg-caption{
   display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border-radius:var(--r-sm);
   background:rgba(22,29,36,.86);border:1px solid var(--border);color:var(--text-muted);font-size:11.5px;white-space:nowrap;

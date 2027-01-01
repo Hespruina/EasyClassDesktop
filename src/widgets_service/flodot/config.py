@@ -7,16 +7,18 @@ import copy
 import json
 import logging
 import math
+import os
 import re
 import shutil
 from pathlib import Path
 
-from easyclass_sdk import paths
+from easyclass_sdk import paths, winactions
+
+from . import action_defs
 
 log = logging.getLogger("widgets_service.flodot.config")
 
 SCHEMA = 1
-EDGE_OFFSET = 5
 
 _HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _TEXT_TYPES = ("name", "text", "random_prefix")
@@ -121,13 +123,26 @@ def default_config() -> dict:
     }
 
 
+def snap_ball_x(diameter: int, geo, side: str = "right") -> int:
+    """计算贴边时悬浮球窗口的精确 x 坐标（可见半圆的平直边与屏幕边缘严格重合）。
+
+    贴边后窗口有一半位于屏幕外：
+      * 左贴边：窗口左半部分被裁掉，可见部分从窗口第 ``d // 2`` 列开始；
+      * 右贴边：窗口右半部分被裁掉，可见部分到窗口第 ``d - d // 2`` 列结束。
+    按 Qt 的整数坐标约定（``QRect.right()`` 为闭区间最右列，屏幕右边界是其 +1），
+    以此反推窗口 x，保证贴边后不残留任何像素空隙。
+    """
+    d = max(1, int(diameter))
+    if side == "left":
+        return int(geo.left()) - d // 2
+    visible = d - d // 2
+    return int(geo.right()) + 1 - visible
+
+
 def default_ball_position(diameter: int, geo, side: str = "right"):
     """根据屏幕 availableGeometry（QRect）计算默认右侧/左侧贴边垂直居中位置。"""
-    d = int(diameter)
-    if side == "left":
-        x = geo.left() - d // 2 + EDGE_OFFSET
-    else:
-        x = geo.right() - d // 2 - EDGE_OFFSET
+    d = max(1, int(diameter))
+    x = snap_ball_x(d, geo, side)
     y = geo.center().y() - d // 2
     return int(x), int(y)
 
@@ -151,16 +166,29 @@ def _merge_state(value) -> dict:
 def merge_button_defaults(item) -> dict:
     item = _dict(item)
     action = _dict(item.get("action"))
+    atype = action.get("type", "none")
+    system_id = action.get("system_id", "")
+    if not isinstance(system_id, str):
+        system_id = ""
     params = action.get("params", {})
-    if params is None:
+    if not isinstance(params, dict):
         params = {}
+    else:
+        params = dict(params)
+    if atype == "run":
+        for key, value in action_defs.default_run_params().items():
+            params.setdefault(key, value)
+    elif atype == "system" and system_id in action_defs.SYSTEM_ACTIONS_BY_ID:
+        for key, value in action_defs.default_system_params(system_id).items():
+            params.setdefault(key, value)
     icon = _dict(item.get("icon"))
     return {
         "id": item.get("id", ""),
         "action": {
-            "type": action.get("type", "none"),
+            "type": atype,
             "app_id": action.get("app_id", ""),
             "shortcut_id": action.get("shortcut_id", ""),
+            "system_id": system_id,
             "params": params,
             "template_id": action.get("template_id", "default"),
         },
@@ -441,6 +469,61 @@ def _validate_template_fields(tpl: dict, p: str, errors: list) -> None:
                 err(f"{ep}.asset", "SVG 元素资源扩展名必须为 .svg")
 
 
+def _validate_elevate_fields(params: dict, sp: str, err) -> None:
+    elevate = params.get("elevate")
+    if not isinstance(elevate, bool):
+        err(f"{sp}.elevate", "以管理员权限必须为布尔值")
+    mode = params.get("elevate_mode")
+    if mode not in action_defs.ELEVATE_MODES:
+        err(f"{sp}.elevate_mode", "提权方式必须为 instant 或 admin_autostart")
+
+
+def _validate_run_action(action: dict, sp: str, err) -> None:
+    params = _dict(action.get("params"))
+    path = params.get("path")
+    if not isinstance(path, str) or not path.replace("\x00", "").strip():
+        err(f"{sp}.params.path", "请选择要打开的文件、文件夹或链接")
+    else:
+        cleaned = winactions.clean_target_text(path)
+        scheme = winactions.url_scheme(cleaned)
+        if scheme:
+            if scheme in winactions.NETWORK_SCHEMES and params.get("elevate") is True:
+                err(f"{sp}.params.elevate", "网络协议链接不支持以管理员权限打开")
+        else:
+            expanded = winactions.expand_target(cleaned)
+            if not expanded or not os.path.exists(expanded):
+                err(f"{sp}.params.path", "路径不存在")
+    _validate_elevate_fields(params, f"{sp}.params", err)
+
+
+def _validate_system_action(action: dict, sp: str, err) -> None:
+    system_id = action.get("system_id")
+    spec = action_defs.SYSTEM_ACTIONS_BY_ID.get(system_id) if isinstance(system_id, str) else None
+    if spec is None:
+        err(f"{sp}.system_id", "请选择系统操作")
+        return
+    params = _dict(action.get("params"))
+    kind = spec.get("kind")
+    if kind == "confirm":
+        if not isinstance(params.get("confirm"), bool):
+            err(f"{sp}.params.confirm", "二次确认必须为布尔值")
+    elif kind == "command":
+        command = params.get("command")
+        if not isinstance(command, str) or not command.replace("\x00", "").strip():
+            err(f"{sp}.params.command", "请输入要执行的命令")
+        cwd = params.get("cwd")
+        if cwd not in (None, ""):
+            if not isinstance(cwd, str):
+                err(f"{sp}.params.cwd", "工作目录格式无效")
+            else:
+                expanded = winactions.expand_target(cwd)
+                if not expanded or not os.path.isdir(expanded):
+                    err(f"{sp}.params.cwd", "工作目录不存在")
+        if not isinstance(params.get("show_window"), bool):
+            err(f"{sp}.params.show_window", "显示窗口必须为布尔值")
+        _validate_elevate_fields(params, f"{sp}.params", err)
+
+
 def validate_config(cfg: dict) -> list:
     """校验补齐默认值后的完整配置，返回 [{path, message}]。"""
     errors = []
@@ -536,8 +619,8 @@ def validate_config(cfg: dict) -> list:
                 seen_button_ids.add(sid)
         action = _dict(b.get("action"))
         atype = action.get("type")
-        if atype not in ("none", "open_app", "shortcut"):
-            err(f"{p}.action.type", "动作类型必须为 none、open_app 或 shortcut")
+        if atype not in ("none", "open_app", "shortcut", "run", "system"):
+            err(f"{p}.action.type", "动作类型必须为 none、open_app、shortcut、run 或 system")
         elif atype == "open_app":
             if not _nonempty_str(action.get("app_id")):
                 err(f"{p}.action.app_id", "请选择要打开的应用")
@@ -551,6 +634,10 @@ def validate_config(cfg: dict) -> list:
             tid = action.get("template_id")
             if not isinstance(tid, str) or not tid.replace("\x00", "").strip() or tid.replace("\x00", "").strip() not in template_ids:
                 err(f"{p}.action.template_id", "展示模板不存在")
+        elif atype == "run":
+            _validate_run_action(action, f"{p}.action", err)
+        elif atype == "system":
+            _validate_system_action(action, f"{p}.action", err)
         label = b.get("label")
         if not isinstance(label, str) or not (1 <= len(label.replace("\x00", "").strip()) <= 20):
             err(f"{p}.label", "按钮文字长度需为 1–20 个字符")
@@ -632,6 +719,39 @@ def _as_int(value, default: int = 0) -> int:
         return default
 
 
+def _clean_elevate_params(params: dict) -> dict:
+    mode = _clean_str(params.get("elevate_mode"), "instant").strip()
+    if mode not in action_defs.ELEVATE_MODES:
+        mode = "instant"
+    return {"elevate": bool(params.get("elevate")), "elevate_mode": mode}
+
+
+def _clean_action_params(action_type: str, system_id: str, params) -> dict:
+    params = params if isinstance(params, dict) else {}
+    if action_type == "run":
+        out = {"path": _clean_str(params.get("path")).strip()}
+        out.update(_clean_elevate_params(params))
+        if winactions.is_network_url(out.get("path")):
+            out["elevate"] = False
+            out["elevate_mode"] = "instant"
+        return out
+    if action_type == "system":
+        spec = action_defs.SYSTEM_ACTIONS_BY_ID.get(system_id)
+        kind = spec.get("kind") if spec else ""
+        if kind == "confirm":
+            return {"confirm": bool(params.get("confirm", True))}
+        if kind == "command":
+            out = {
+                "command": _clean_str(params.get("command")),
+                "cwd": _clean_str(params.get("cwd")).strip(),
+                "show_window": bool(params.get("show_window")),
+            }
+            out.update(_clean_elevate_params(params))
+            return out
+        return {}
+    return _strip_nulls(copy.deepcopy(params))
+
+
 def clean_button(b: dict) -> dict:
     b = merge_button_defaults(b)
     action = b.get("action") or {}
@@ -640,13 +760,16 @@ def clean_button(b: dict) -> dict:
         params = {}
     icon = _dict(b.get("icon"))
     mode = _clean_str(icon.get("mode"), "auto").strip() or "auto"
+    atype = _clean_str(action.get("type"), "none").strip() or "none"
+    system_id = _clean_str(action.get("system_id")).strip()
     return {
         "id": _clean_str(b.get("id")).strip(),
         "action": {
-            "type": _clean_str(action.get("type"), "none").strip() or "none",
+            "type": atype,
             "app_id": _clean_str(action.get("app_id")).strip(),
             "shortcut_id": _clean_str(action.get("shortcut_id")).strip(),
-            "params": _strip_nulls(copy.deepcopy(params)),
+            "system_id": system_id,
+            "params": _clean_action_params(atype, system_id, params),
             "template_id": _clean_str(action.get("template_id"), "default").strip() or "default",
         },
         "label": _clean_str(b.get("label")).strip(),

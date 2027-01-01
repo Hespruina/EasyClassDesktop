@@ -9,6 +9,81 @@
   const ui = function () { return FD.store.ui; };
   const draft = function () { return FD.store.draft; };
 
+  const SYSTEM_ACTION_LIST = [
+    { id: 'explorer', label: '启动文件资源管理器', kind: 'none' },
+    { id: 'taskmgr', label: '启动任务管理器', kind: 'none' },
+    { id: 'control_panel', label: '打开控制面板', kind: 'none' },
+    { id: 'show_desktop', label: '显示桌面', kind: 'none' },
+    { id: 'lock', label: '锁屏', kind: 'none' },
+    { id: 'press_esc', label: '按下 ESC', kind: 'none' },
+    { id: 'press_alt_f4', label: '按下 Alt+F4', kind: 'none' },
+    { id: 'shutdown', label: '关机', kind: 'confirm' },
+    { id: 'restart', label: '重启', kind: 'confirm' },
+    { id: 'pwsh', label: '执行 pwsh 命令', kind: 'command' },
+    { id: 'cmd', label: '执行 cmd 命令', kind: 'command' }
+  ];
+  const SYSTEM_ACTION_MAP = {};
+  SYSTEM_ACTION_LIST.forEach(function (x) { SYSTEM_ACTION_MAP[x.id] = x; });
+  const NETWORK_SCHEMES = ['http', 'https', 'ftp', 'ftps', 'sftp', 'smb', 'ssh', 'telnet', 'ws', 'wss'];
+  let elevateModeBusy = false;
+
+  function systemActionLabel(id) {
+    const item = SYSTEM_ACTION_MAP[String(id || '')];
+    return item ? item.label : '';
+  }
+  function defaultSystemParams(id) {
+    if (id === 'shutdown' || id === 'restart') return { confirm: true };
+    if (id === 'pwsh' || id === 'cmd') {
+      return { command: '', cwd: '', show_window: false, elevate: false, elevate_mode: 'instant' };
+    }
+    return {};
+  }
+  function defaultRunParams() {
+    return { path: '', elevate: false, elevate_mode: 'instant' };
+  }
+  function defaultActionParams(type) {
+    if (type === 'run') return defaultRunParams();
+    return {};
+  }
+  function cleanTargetText(target) {
+    let s = String(target === null || target === undefined ? '' : target).trim();
+    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') s = s.slice(1, -1).trim();
+    return s;
+  }
+  function urlScheme(target) {
+    const s = cleanTargetText(target);
+    const m = /^([A-Za-z][A-Za-z0-9+.\-]*):/.exec(s);
+    if (!m) return '';
+    const scheme = m[1].toLowerCase();
+    if (scheme.length === 1) {
+      const rest = s.charAt(2);
+      if (rest === '\\' || rest === '/' || rest === '') return '';
+    }
+    return scheme;
+  }
+  function isNetworkTarget(target) {
+    return NETWORK_SCHEMES.indexOf(urlScheme(target)) >= 0;
+  }
+  function autoRunLabel(target) {
+    const s = cleanTargetText(target);
+    if (!s) return '';
+    const scheme = urlScheme(s);
+    if (scheme) {
+      try {
+        const u = new URL(s);
+        if (u.hostname) return u.hostname.slice(0, 20);
+      } catch (e) { /* ignore */ }
+      return (scheme + ':').slice(0, 20);
+    }
+    const trimmed = s.replace(/[\\/]+$/, '');
+    const parts = trimmed.split(/[\\/]/);
+    return String(parts[parts.length - 1] || s).slice(0, 20);
+  }
+  function shouldAutoLabel(currentLabel, oldAuto) {
+    const cur = String(currentLabel || '').trim();
+    return !cur || (oldAuto && cur === oldAuto);
+  }
+
   /* ================= 轻量 UI 组件：toast / modal / prompt ================= */
   FD.toast = function (message, kind) {
     const wrap = $('toastWrap');
@@ -206,6 +281,16 @@
       const text = btn.label || (sc && sc.name) || '快';
       if (sc && U.isImageRef(sc.icon)) return { url: sc.icon, text: text };
       return { url: '', text: text };
+    }
+    if (a.type === 'system') {
+      const sid = String(a.system_id || '');
+      if (SYSTEM_ACTION_MAP[sid]) {
+        return { url: '/api/flodot/system-icon/' + encodeURIComponent(sid), text: btn.label || SYSTEM_ACTION_MAP[sid].label };
+      }
+      return { url: '', text: btn.label || '系' };
+    }
+    if (a.type === 'run') {
+      return { url: '/api/flodot/system-icon/generic_file', text: btn.label || '文' };
     }
     return { url: '', text: btn.label || '按' };
   }
@@ -678,6 +763,86 @@
     return out.join('');
   }
 
+  function elevateControlHtml(params, disabled, reason) {
+    const checked = !!params.elevate && !disabled;
+    const mode = params.elevate_mode === 'admin_autostart' ? 'admin_autostart' : 'instant';
+    let html = '<label class="check-chip"' + (disabled ? ' style="opacity:.5;cursor:not-allowed"' : '') + '>' +
+      '<input type="checkbox" data-elevate="1"' + (checked ? ' checked' : '') + (disabled ? ' disabled' : '') + '><span>以管理员权限运行</span></label>';
+    if (disabled) {
+      html += '<div class="field-hint" style="margin-top:8px">' + U.esc(reason || '当前目标不支持以管理员权限打开') + '</div>';
+      return html;
+    }
+    if (!checked) {
+      html += '<div class="field-hint" style="margin-top:8px">勾选后可选择提权方式，默认“即时提权”。</div>';
+      return html;
+    }
+    html += '<div class="check-row" style="margin-top:8px"><span class="field-hint">提权方式</span><div class="segmented">' +
+      [['instant', '即时提权'], ['admin_autostart', '管理员自启']].map(function (o) {
+        return '<button type="button" class="' + (mode === o[0] ? 'active' : '') + '" data-act="set-elevate-mode" data-value="' + o[0] + '">' + o[1] + '</button>';
+      }).join('') + '</div></div>';
+    if (mode === 'admin_autostart') {
+      html += '<div class="field-hint" style="margin-top:6px">需要设置中已开启“以管理员权限自启动”；切换到本项会自动申请 UAC 并尝试打开该开关。</div>';
+    } else {
+      html += '<div class="field-hint" style="margin-top:6px">本会话首次提权时申请一次 UAC，之后所有特权动作复用提权助手，不再弹窗。</div>';
+    }
+    return html;
+  }
+
+  function runFieldsHtml(ctx, p) {
+    const params = ctx.btn.action.params || {};
+    const pathValue = String(params.path || '');
+    const network = isNetworkTarget(pathValue);
+    const inner = '<div class="inline-ctl">' +
+      '<input type="text" data-run-path="1" data-old-path="' + U.esc(pathValue) + '" placeholder="文件、文件夹或任意 URL" value="' + U.esc(pathValue) + '">' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-act="run-browse" data-kind="file">选择文件</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-act="run-browse" data-kind="folder">选择文件夹</button>' +
+      '</div>';
+    return fieldHtml('路径 / URL', inner, p + '.action.params.path', '支持本地文件、文件夹与任意 URL（含本机注册协议）；文件/文件夹保存时校验存在，URL 不校验') +
+      fieldHtml('以管理员权限', elevateControlHtml(params, network, '常见网络协议 URL 不支持以管理员权限打开'), p + '.action.params.elevate', '');
+  }
+
+  function systemFieldsHtml(ctx, p) {
+    const action = ctx.btn.action;
+    const params = action.params || {};
+    const sid = String(action.system_id || '');
+    const out = [];
+    let opts = '<option value="">请选择系统操作</option>';
+    opts += SYSTEM_ACTION_LIST.map(function (item) {
+      return '<option value="' + item.id + '"' + (sid === item.id ? ' selected' : '') + '>' + U.esc(item.label) + '</option>';
+    }).join('');
+    out.push(fieldHtml('系统操作', '<select data-sys-select="1">' + opts + '</select>', p + '.action.system_id', '切换系统操作会重置对应参数；标签为空时自动填入操作名'));
+    const spec = SYSTEM_ACTION_MAP[sid];
+    if (!spec) return out.join('');
+    if (spec.kind === 'confirm') {
+      out.push(fieldHtml('执行前二次确认',
+        '<label class="check-chip"><input type="checkbox" data-sys-confirm="1"' + (params.confirm !== false ? ' checked' : '') + '><span>执行前弹出确认框</span></label>',
+        p + '.action.params.confirm',
+        '关闭后点击按钮将立即执行，不再弹出确认框；默认开启。'));
+    } else if (spec.kind === 'command') {
+      const example = sid === 'pwsh' ? '例如：Get-Process | Sort-Object CPU -Descending | Select-Object -First 10' : '例如：dir /b';
+      out.push(fieldHtml('命令内容',
+        '<textarea data-sys-command="1" rows="5" placeholder="' + U.esc(example) + '">' + U.esc(params.command || '') + '</textarea>',
+        p + '.action.params.command',
+        '支持多行脚本；默认隐藏窗口后台执行，失败或退出码非 0 时托盘通知。'));
+      out.push(fieldHtml('工作目录（可选）',
+        '<input type="text" data-sys-cwd="1" value="' + U.esc(params.cwd || '') + '" placeholder="留空使用 %USERPROFILE%">',
+        p + '.action.params.cwd',
+        '支持 %VAR% 环境变量；保存时若填写会校验目录存在。'));
+      out.push(fieldHtml('显示窗口',
+        '<label class="check-chip"><input type="checkbox" data-sys-show-window="1"' + (params.show_window ? ' checked' : '') + '><span>显示命令窗口（默认关闭）</span></label>',
+        p + '.action.params.show_window',
+        '勾选后显示终端窗口；退出码非 0 仍会托盘通知。'));
+      out.push(fieldHtml('以管理员权限', elevateControlHtml(params, false, ''), p + '.action.params.elevate', ''));
+    } else {
+      if (sid === 'taskmgr') {
+        out.push('<div class="notice">此操作无参数。任务管理器需要管理员权限：点击按钮时会通过提权助手申请（本会话首次提权弹一次 UAC，之后不再弹窗）。</div>');
+      } else {
+        out.push('<div class="notice">此操作无参数。</div>');
+      }
+    }
+    return out.join('');
+  }
+
   function renderButtonPanel() {
     const root = els.buttonPanel;
     if (!root || !draft()) return;
@@ -699,8 +864,9 @@
       return;
     }
     const idx = ctx.idx, btn = ctx.btn;
-    if (!btn.action || typeof btn.action !== 'object') btn.action = { type: 'none', app_id: '', shortcut_id: '', params: {}, template_id: defaultTemplateId() };
+    if (!btn.action || typeof btn.action !== 'object') btn.action = { type: 'none', app_id: '', shortcut_id: '', system_id: '', params: {}, template_id: defaultTemplateId() };
     const action = btn.action;
+    if (typeof action.system_id !== 'string') action.system_id = '';
     if (!action.params || typeof action.params !== 'object' || Array.isArray(action.params)) action.params = {};
     if (!action.template_id) action.template_id = defaultTemplateId();
     if (!btn.icon || typeof btn.icon !== 'object') btn.icon = { mode: 'auto', asset: null };
@@ -723,7 +889,7 @@
       html.push('<div class="notice warn">当前网格为 ' + rows + ' 行 × ' + cols + ' 列（最多显示 ' + cap + ' 个按钮），该按钮超出容量，不会显示在菜单中，但会保留在配置里。</div>');
     }
     html.push(fieldHtml('动作类型',
-      '<div class="segmented">' + [['none', '空'], ['open_app', '打开应用'], ['shortcut', '快捷操作']].map(function (o) {
+      '<div class="segmented">' + [['none', '空'], ['open_app', '打开应用'], ['shortcut', '快捷操作'], ['run', '打开文件'], ['system', '系统操作']].map(function (o) {
         return '<button type="button" class="' + (action.type === o[0] ? 'active' : '') + '" data-act="set-action-type" data-value="' + o[0] + '">' + o[1] + '</button>';
       }).join('') + '</div>', p + '.action.type', ''));
 
@@ -731,16 +897,22 @@
       html.push(openAppFieldHtml(ctx, p));
     } else if (action.type === 'shortcut') {
       html.push(shortcutFieldsHtml(ctx, p));
+    } else if (action.type === 'run') {
+      html.push(runFieldsHtml(ctx, p));
+    } else if (action.type === 'system') {
+      html.push(systemFieldsHtml(ctx, p));
     }
 
-    const tplList = d.reveal_templates || [];
-    const tplExists = tplList.some(function (t) { return t.id === action.template_id; });
-    let tplOptions = '';
-    if (!tplExists) tplOptions += '<option value="' + U.esc(action.template_id || '') + '" selected>（模板不存在：' + U.esc(action.template_id || '未选择') + '）</option>';
-    tplOptions += tplList.map(function (t) {
-      return '<option value="' + U.esc(t.id) + '"' + (action.template_id === t.id ? ' selected' : '') + '>' + U.esc(t.name || t.id) + '</option>';
-    }).join('');
-    html.push(fieldHtml('展示窗模板', '<select data-btn-template="1">' + tplOptions + '</select>', p + '.action.template_id', '动作执行成功后，结果将使用该模板显示'));
+    if (action.type !== 'run' && action.type !== 'system') {
+      const tplList = d.reveal_templates || [];
+      const tplExists = tplList.some(function (t) { return t.id === action.template_id; });
+      let tplOptions = '';
+      if (!tplExists) tplOptions += '<option value="' + U.esc(action.template_id || '') + '" selected>（模板不存在：' + U.esc(action.template_id || '未选择') + '）</option>';
+      tplOptions += tplList.map(function (t) {
+        return '<option value="' + U.esc(t.id) + '"' + (action.template_id === t.id ? ' selected' : '') + '>' + U.esc(t.name || t.id) + '</option>';
+      }).join('');
+      html.push(fieldHtml('展示窗模板', '<select data-btn-template="1">' + tplOptions + '</select>', p + '.action.template_id', '动作执行成功后，结果将使用该模板显示'));
+    }
 
     const labelLen = String(btn.label || '').length;
     html.push(fieldHtml('标签 <span class="label-count" data-label-count="1">' + labelLen + '/20</span>',
@@ -755,7 +927,9 @@
     }
     const autoDesc = action.type === 'open_app' ? '自动图标：显示所选应用的图标'
       : (action.type === 'shortcut' ? '自动图标：显示快捷操作的后端图标，否则显示标签首字圆形徽标'
-        : '自动图标：显示标签首字圆形徽标');
+        : (action.type === 'run' ? '自动图标：显示文件/文件夹在资源管理器中的图标，URL 回退通用文件图标'
+          : (action.type === 'system' ? '自动图标：使用内置 SVG 图标，可自定义图片'
+            : '自动图标：显示标签首字圆形徽标')));
     html.push(fieldHtml('图标',
       '<div class="icon-editor"><div class="icon-preview-box" data-icon-preview="1">' + iconPreview + '</div>' +
       '<div class="icon-editor-main"><div class="segmented">' +
@@ -864,7 +1038,7 @@
     while (names['按钮 ' + n]) n++;
     const btn = {
       id: U.uuid(),
-      action: { type: 'none', app_id: '', shortcut_id: '', params: {}, template_id: defaultTemplateId() },
+      action: { type: 'none', app_id: '', shortcut_id: '', system_id: '', params: {}, template_id: defaultTemplateId() },
       label: ('按钮 ' + n).slice(0, 20),
       icon: { mode: 'auto', asset: null }
     };
@@ -903,16 +1077,104 @@
     const buttons = draft().menu.buttons || [];
     const btn = buttons[idx];
     if (!btn) return;
-    if (['none', 'open_app', 'shortcut'].indexOf(type) < 0) return;
+    if (['none', 'open_app', 'shortcut', 'run', 'system'].indexOf(type) < 0) return;
     const old = btn.action || {};
     if (old.type === type) return;
-    btn.action = { type: type, app_id: '', shortcut_id: '', params: {}, template_id: old.template_id && (draft().reveal_templates || []).some(function (t) { return t.id === old.template_id; }) ? old.template_id : defaultTemplateId() };
+    btn.action = {
+      type: type, app_id: '', shortcut_id: '', system_id: '',
+      params: defaultActionParams(type),
+      template_id: old.template_id && (draft().reveal_templates || []).some(function (t) { return t.id === old.template_id; }) ? old.template_id : defaultTemplateId()
+    };
     btn.icon = { mode: 'auto', asset: null };
     btn.label = type === 'none' ? '按钮' : '';
     ui().openDropdown = null;
     clearButtonErrors();
     FD.store.touch('button-action');
     renderMenuSection();
+  }
+
+  function selectSystemAction(idx, systemId) {
+    const buttons = draft().menu.buttons || [];
+    const btn = buttons[idx];
+    if (!btn) return;
+    const oldSid = String(btn.action.system_id || '');
+    if (oldSid === systemId) return;
+    const oldParams = btn.action.params || {};
+    btn.action.system_id = systemId;
+    if ((oldSid === 'pwsh' || oldSid === 'cmd') && (systemId === 'pwsh' || systemId === 'cmd')) {
+      btn.action.params = Object.assign({}, defaultSystemParams(systemId), {
+        command: oldParams.command || '',
+        cwd: oldParams.cwd || '',
+        show_window: !!oldParams.show_window,
+        elevate: !!oldParams.elevate,
+        elevate_mode: oldParams.elevate_mode === 'admin_autostart' ? 'admin_autostart' : 'instant'
+      });
+    } else {
+      btn.action.params = defaultSystemParams(systemId);
+    }
+    const oldLabel = systemActionLabel(oldSid);
+    if (shouldAutoLabel(btn.label, oldLabel)) btn.label = (systemActionLabel(systemId) || '').slice(0, 20);
+    clearButtonErrors();
+    FD.store.touch('button-system');
+    renderMenuSection();
+  }
+
+  async function pickRunTarget(idx, kind) {
+    const res = kind === 'folder' ? await FD.api.pickFolder() : await FD.api.pickFile();
+    if (!res.ok || !res.data || res.data.ok === false) {
+      const msg = res.error || (res.data && res.data.error) || '打开选择框失败';
+      FD.toast(msg, 'err');
+      return;
+    }
+    const chosen = res.data.path ? String(res.data.path) : '';
+    if (!chosen) return;
+    const ctx = btnCtx();
+    if (!ctx || ctx.idx !== idx) return;
+    const btn = ctx.btn;
+    const params = btn.action.params = btn.action.params || {};
+    const oldAuto = autoRunLabel(params.path || '');
+    params.path = chosen;
+    if (isNetworkTarget(chosen)) { params.elevate = false; params.elevate_mode = 'instant'; }
+    if (shouldAutoLabel(btn.label, oldAuto)) btn.label = autoRunLabel(chosen).slice(0, 20);
+    clearButtonErrors();
+    FD.store.touch('button-run-path');
+    renderMenuSection();
+  }
+
+  async function setElevateMode(idx, mode) {
+    if (elevateModeBusy) return;
+    const ctx = btnCtx();
+    if (!ctx || ctx.idx !== idx) return;
+    const btn = ctx.btn;
+    const params = btn.action.params = btn.action.params || {};
+    const value = mode === 'admin_autostart' ? 'admin_autostart' : 'instant';
+    if (params.elevate_mode === value) return;
+    if (value === 'admin_autostart') {
+      elevateModeBusy = true;
+      FD.toast('正在申请管理员权限并开启“以管理员权限自启动”…', 'info');
+      let res;
+      try {
+        res = await FD.api.enableAdminAutostart(true);
+      } catch (e) {
+        res = { ok: false, error: '请求失败' };
+      }
+      elevateModeBusy = false;
+      if (!res.ok || !res.data || res.data.ok === false) {
+        const msg = res.error || (res.data && res.data.error) || '已取消';
+        FD.toast('未开启管理员自启：' + msg, 'err');
+        return;
+      }
+      FD.toast('已开启“以管理员权限自启动”', 'ok');
+      const ctx2 = btnCtx();
+      if (!ctx2 || ctx2.idx !== idx) return;
+    }
+    const ctx3 = btnCtx();
+    if (!ctx3 || ctx3.idx !== idx) return;
+    const params3 = ctx3.btn.action.params = ctx3.btn.action.params || {};
+    params3.elevate_mode = value;
+    clearBtnError('menu.buttons.' + idx + '.params.elevate_mode');
+    FD.store.touch('button-elevate-mode');
+    renderButtonPanel();
   }
   function selectOpenApp(idx, appId) {
     const btn = (draft().menu.buttons || [])[idx];
@@ -1096,6 +1358,16 @@
         els.btnIconFile.click();
         break;
       }
+      case 'run-browse': {
+        if (!ctx) break;
+        pickRunTarget(idx, target.getAttribute('data-kind') === 'folder' ? 'folder' : 'file');
+        break;
+      }
+      case 'set-elevate-mode': {
+        if (!ctx) break;
+        setElevateMode(idx, target.getAttribute('data-value'));
+        break;
+      }
       default: break;
     }
   }
@@ -1131,6 +1403,40 @@
       FD.store.clearError(path);
       FD.store.touch('button-param');
       if (f.max_from) refreshIntegerDom(ctx);
+      return;
+    }
+    if (target.matches('[data-run-path]')) {
+      const params = btn.action.params = btn.action.params || {};
+      params.path = target.value;
+      const network = isNetworkTarget(target.value);
+      if (network) {
+        params.elevate = false;
+        params.elevate_mode = 'instant';
+        const cb = els.buttonPanel.querySelector('[data-elevate]');
+        if (cb) { cb.checked = false; cb.disabled = true; }
+      } else {
+        const cb = els.buttonPanel.querySelector('[data-elevate]');
+        if (cb) cb.disabled = false;
+      }
+      FD.store.clearError('menu.buttons.' + idx + '.action.params.path');
+      unmarkField(fieldEl);
+      FD.store.touch('button-run-path');
+      return;
+    }
+    if (target.matches('[data-sys-command]')) {
+      const params = btn.action.params = btn.action.params || {};
+      params.command = target.value;
+      FD.store.clearError('menu.buttons.' + idx + '.action.params.command');
+      unmarkField(fieldEl);
+      FD.store.touch('button-command');
+      return;
+    }
+    if (target.matches('[data-sys-cwd]')) {
+      const params = btn.action.params = btn.action.params || {};
+      params.cwd = target.value;
+      FD.store.clearError('menu.buttons.' + idx + '.action.params.cwd');
+      unmarkField(fieldEl);
+      FD.store.touch('button-cwd');
       return;
     }
     if (target.matches('[data-btn-label]')) {
@@ -1186,6 +1492,64 @@
       }
       FD.store.touch('button-param');
       if (f.max_from) refreshIntegerDom(ctx);
+      return;
+    }
+    if (target.matches('[data-run-path]')) {
+      const params = btn.action.params = btn.action.params || {};
+      const oldPath = target.getAttribute('data-old-path') || '';
+      const oldAuto = autoRunLabel(oldPath);
+      const value = target.value;
+      params.path = value;
+      if (isNetworkTarget(value)) {
+        params.elevate = false;
+        params.elevate_mode = 'instant';
+      }
+      if (shouldAutoLabel(btn.label, oldAuto)) {
+        const newLabel = autoRunLabel(value).slice(0, 20);
+        btn.label = newLabel;
+        const labelInput = els.buttonPanel.querySelector('[data-btn-label]');
+        if (labelInput) labelInput.value = newLabel;
+        const counter = els.buttonPanel.querySelector('[data-label-count]');
+        if (counter) counter.textContent = newLabel.length + '/20';
+        updateGridCellLabel(btn.id, newLabel);
+      }
+      target.setAttribute('data-old-path', value);
+      FD.store.clearError('menu.buttons.' + idx + '.action.params.path');
+      const fieldEl = target.closest('.field');
+      if (fieldEl) unmarkField(fieldEl);
+      FD.store.touch('button-run-path');
+      return;
+    }
+    if (target.matches('[data-sys-select]')) {
+      selectSystemAction(idx, target.value);
+      return;
+    }
+    if (target.matches('[data-sys-confirm]')) {
+      const params = btn.action.params = btn.action.params || {};
+      params.confirm = !!target.checked;
+      FD.store.clearError('menu.buttons.' + idx + '.action.params.confirm');
+      FD.store.touch('button-confirm');
+      return;
+    }
+    if (target.matches('[data-sys-show-window]')) {
+      const params = btn.action.params = btn.action.params || {};
+      params.show_window = !!target.checked;
+      FD.store.clearError('menu.buttons.' + idx + '.action.params.show_window');
+      FD.store.touch('button-show-window');
+      return;
+    }
+    if (target.matches('[data-elevate]')) {
+      const params = btn.action.params = btn.action.params || {};
+      if (target.checked) {
+        params.elevate = true;
+        params.elevate_mode = 'instant';
+      } else {
+        params.elevate = false;
+        params.elevate_mode = 'instant';
+      }
+      FD.store.clearError('menu.buttons.' + idx + '.action.params.elevate');
+      FD.store.touch('button-elevate');
+      renderButtonPanel();
       return;
     }
     if (target.matches('[data-param-enum]')) {

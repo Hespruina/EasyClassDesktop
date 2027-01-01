@@ -88,6 +88,12 @@ APPS = {
         "icon": "resources/logo.ico",
         "plugins": ["--enable-plugin=pyside6", "--include-module=PySide6.QtSvg"],
     },
+    "EasyClassAdministratorTool": {
+        "entry": "EasyClassAdministratorTool.py",
+        "data": [("resources", "resources")],
+        "console": "disable",
+        "icon": "resources/logo.ico",
+    },
     "EasyClassPackageManager": {
         "entry": "EasyClassPackageManager.py",
         "data": [("resources", "resources")],
@@ -245,7 +251,14 @@ def assemble_install_stage():
     if INSTALL_STAGE.exists():
         shutil.rmtree(INSTALL_STAGE)
     INSTALL_STAGE.mkdir(parents=True, exist_ok=True)
-    for name in ("EasyClassLauncher", "EasyCore", "EasyClassWebview", "EasyClassWidgets", "EasyClassPackageManager"):
+    for name in (
+        "EasyClassLauncher",
+        "EasyClassAdministratorTool",
+        "EasyCore",
+        "EasyClassWebview",
+        "EasyClassWidgets",
+        "EasyClassPackageManager",
+    ):
         src = BUILD_DIR / f"{name}.dist"
         if not src.exists():
             raise SystemExit(f"缺少构建产物: {src}")

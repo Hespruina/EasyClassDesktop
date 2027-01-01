@@ -122,8 +122,8 @@ class ChainTest(unittest.TestCase):
         chain = migrations.chain_steps(BASE_VERSION, current_version)
         self.assertEqual([(frm, step.to) for frm, step in chain],
                          [('0.0.0', '0.0.7'), ('0.0.7', '0.0.8'), ('0.0.8', '0.0.9'),
-                          ('0.0.9', '0.0.10')])
-        # 已装 0.0.9 用户升级到当前版本链路可达
+                          ('0.0.9', '0.0.10'), ('0.0.10', '0.0.11')])
+        # 已装 0.0.10 用户升级到当前版本链路可达
         self.assertEqual([(frm, step.to) for frm, step in chain][-1][1], current_version)
 
 

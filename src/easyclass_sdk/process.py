@@ -450,7 +450,7 @@ def kill_runtime_services(exclude=()) -> int:
     """按运行时记录兜底结束残留服务进程（用于 Launcher 不可用时的退出清理）。"""
     skip = {int(p) for p in (exclude or []) if p} | {os.getpid()}
     killed = 0
-    for name in ("webview", "easycore", "widgets", "launcher"):
+    for name in ("webview", "easycore", "widgets", "launcher", "administrator_tool"):
         info = paths.read_runtime(name)
         if not info:
             continue
