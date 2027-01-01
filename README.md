@@ -433,7 +433,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
 1. **build（矩阵，最多 6 并发）**：对 13 个应用逐一处理
    - 检出本仓库与上游 `EasyClass`，按应用准备同级源码目录；`EasyCore` 额外从 Hugging Face 下载易字数模型；
    - 安装 Python 3.13 与依赖；`python -m compileall -q src packaging` 做语法校验；
-   - 计算源码哈希（入口脚本、模块、共享 SDK、`build.py`、workflow、资源、工具清单、上游相关目录、`NUITKA_LTO`），据此恢复 `dist` 缓存：命中即完全跳过 Nuitka 编译；
+   - 计算源码哈希（按应用精确取输入：入口脚本、该应用实际使用的 `src/` 模块目录（含 `localdata_core`）、共享 SDK（含 `__version__`）、`build.py`、该应用嵌入的资源与图标、该应用使用的上游 EasyClass 目录/文件，以及 `NUITKA_LTO`），据此恢复 `dist` 缓存：命中即完全跳过 Nuitka 编译；`workflow` 文件、其它应用的子包清单与不相关的上游目录不参与哈希，上游 EasyClass 主仓库的对应目录变化只使依赖它的应用哈希失配并重编；
    - 恢复 clcache 中间产物缓存（`restore-keys` 跨提交复用）；未命中时执行 `python packaging/build.py --only <App> --skip-installer`；
    - 上传 `<App>-dist` artifact（保留 1 天）。
 2. **assemble**：下载全部 dist artifact → 执行 `python packaging/build.py --skip-build` 组装安装目录、生成应用包并调用 Inno Setup → 将 `dist/packages` 压缩为 `packages.zip` → 上传安装程序与 `packages.zip` artifact（保留 14 天）。
@@ -444,7 +444,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
    - 脚本 `packaging/publish_webdav.sh`（bash + curl）：请求带自定义 UA `EasyClassDesktop-CI/1.0`（可用 `EASYCLASS_WEBDAV_USER_AGENT` 覆盖），便于服务端/WAF 按 UA 放行 CI；MKCOL 目标目录（405 视为已存在），每文件最多 8 次尝试，指数退避封顶 60s 加 0–2s 抖动，仅对 `000/408/423/425/429/5xx` 重试，`401/403/404` 等显式 4xx 立即失败（首次失败输出响应头与响应体前 400 字符便于定位）；PUT 接受 200/201/204 后 HEAD 校验 `Content-Length`，单文件失败不中断其余上传，末尾汇总失败并 exit 1；
    - 凭据通过仓库 Secrets 提供：`EASYCLASS_WEBDAV_INSTALLER_USER` / `EASYCLASS_WEBDAV_INSTALLER_PASSWORD`（安装包账号）、`EASYCLASS_WEBDAV_PACKAGES_USER` / `EASYCLASS_WEBDAV_PACKAGES_PASSWORD`（子包账号）；地址默认 `https://drive.zhrhello.top/dav`；
    - 同一 job 末尾执行 `Push packages to EasyCore` 步骤（`if: !cancelled()`，与 WebDAV 相互独立）：脚本 `packaging/publish_easycore.sh` 把同一批子包以 multipart 形式 `POST https://easyclass.zhrhello.top/easycore/api/ci/update_packages`（请求头 `X-CI-Key`），由 EasyCore 校验后原子落盘到 `packages/<包ID>/`，即时成为云端下载源；仅子包变化时同样只推送变化的子包；密钥来自仓库 Secret `EASYCLASS_CI_UPDATE_KEY`，须与 EasyCore `config.yml` 的 `ci.update_packages_key` 一致（该值由 EasyCore 首次启动时自动生成 128 字符随机串并写回 config.yml）；
-   - LTO：发布模式或任一子包版本变化时 `NUITKA_LTO=yes`（`meta` 输出 `lto`），普通 push 为 `no`，两种缓存互不串用。
+   - LTO：发布模式（手动触发或顶层版本变化）下全部应用 `NUITKA_LTO=yes`；仅子包版本变化时只对本轮变化的子包对应应用置 `yes`（`Randamer` 同时包含随包合并的 `RandamerBackend`），其余应用保持 `no` 并命中各自缓存；两种模式的缓存互不串用。
 
 ---
 

@@ -26,7 +26,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       release: ${{ steps.version.outputs.release }}
       packages_changed: ${{ steps.packages.outputs.changed }}
-      lto: ${{ steps.packages.outputs.lto }}
+      lto_apps: ${{ steps.packages.outputs.lto_apps }}
     steps:
       - name: Checkout EasyClassDesktop
         uses: actions/checkout@v4
@@ -129,20 +129,29 @@ jobs:
           fi
           echo "子包版本变化: ${changed:-无}"
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
-          if [ "${{ steps.version.outputs.release }}" = "true" ] || [ -n "$changed" ]; then
-            echo "lto=yes" >> "$GITHUB_OUTPUT"
-          else
-            echo "lto=no" >> "$GITHUB_OUTPUT"
+          # 需要以 LTO 模式重编的 app：仅本轮子包版本变化对应的应用（Randamer 含随包合并的 RandamerBackend）；
+          # 以逗号包裹形式输出，便于构建矩阵按 ",<app>," 精确匹配，避免子串误判。
+          lto_apps=","
+          if [ -n "$changed" ]; then
+            IFS=',' read -ra changed_ids <<< "$changed"
+            for pkg_id in "${changed_ids[@]}"; do
+              lto_apps="${lto_apps}${pkg_id},"
+              if [ "$pkg_id" = "Randamer" ]; then
+                lto_apps="${lto_apps}RandamerBackend,"
+              fi
+            done
           fi
+          echo "lto_apps=${lto_apps}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.app }}
     needs: meta
     runs-on: windows-latest
     env:
-      # 手动触发、顶层版本号变化或任一子包版本变化时开启 LTO（产物更小）；
-      # 普通 push 关 LTO（链接快）。该值进入下方 source hash，确保两种模式的产物缓存互不串用。
-      NUITKA_LTO: ${{ needs.meta.outputs.lto }}
+      # 发布模式（手动触发 / 顶层版本变化）时全部应用开启 LTO；
+      # 仅子包版本变化时只对该子包对应的 app 开启 LTO，其余 app 保持原模式并命中各自缓存。
+      # 该值进入下方 source hash，确保两种模式的产物缓存互不串用。
+      NUITKA_LTO: ${{ (needs.meta.outputs.release == 'true' || contains(needs.meta.outputs.lto_apps, format(',{0},', matrix.app))) && 'yes' || 'no' }}
     strategy:
       fail-fast: false
       max-parallel: 6
@@ -150,46 +159,32 @@ jobs:
         include:
           - app: EasyCore
             entry: EasyCore.py
-            module: easycore_local
           - app: EasyClassLauncher
             entry: EasyClassLauncher.py
-            module: launcher
           - app: EasyClassWebview
             entry: EasyClassWebview.py
-            module: webview_service
           - app: EasyClassWidgets
             entry: EasyClassWidgets.py
-            module: widgets_service
           - app: EasyClassPackageManager
             entry: EasyClassPackageManager.py
-            module: packagemanager
           - app: Randamer
             entry: Randamer.py
-            module: randamer_app
           - app: RandamerBackend
             entry: RandamerBackend.py
-            module: randamer_backend
           - app: FloDot
             entry: FloDot.py
-            module: flodot_app
           - app: EasyCounter
             entry: EasyCounter.py
-            module: tool_app
           - app: EasyTasks
             entry: EasyTasks.py
-            module: tool_app
           - app: EasySeats
             entry: EasySeats.py
-            module: tool_app
           - app: EasyScore
             entry: EasyScore.py
-            module: tool_app
           - app: EasyTextCounter
             entry: EasyTextCounter.py
-            module: tool_app
           - app: EasyClassUpdater
             entry: EasyClassUpdater.py
-            module: updater
     defaults:
       run:
         shell: pwsh
@@ -271,54 +266,83 @@ jobs:
         working-directory: EasyClassDesktop
         run: python -m compileall -q src packaging
 
-      # 增量判定：对该 app 的入口、模块、共享 SDK、构建脚本、workflow 和资源取 git 对象哈希。
-      # 任一相关源文件变化 → hash 变化 → dist 缓存未命中 → 重新编译该 app。
-      # 未变化的 app 命中 dist 缓存，完全跳过 Nuitka。
+      # 增量判定：只对该 app 实际参与编译的输入取哈希——
+      # 入口、模块源码、共享 SDK（含 __version__，版本变更属于发布模式）、构建脚本、
+      # 该 app 嵌入的资源/图标，以及该 app 使用的上游 EasyClass 目录/文件。
+      # workflow 文件与其它 app 的子包清单不参与哈希；上游 EasyClass 主仓库的
+      # 对应目录一旦变化，仅依赖它的 app 哈希失配并重编。
       - name: Compute source hash
         id: srchash
         working-directory: EasyClassDesktop
         run: |
+          $appName = "${{ matrix.app }}"
+
+          # 本仓库输入：git 对象哈希（内容或文件名变化都会改变哈希）。
           $paths = @(
             "HEAD:packaging/entries/${{ matrix.entry }}",
-            "HEAD:src/${{ matrix.module }}",
             "HEAD:src/easyclass_sdk",
-            "HEAD:packaging/build.py",
-            "HEAD:.github/workflows/build-installer.yml",
-            "HEAD:resources",
-            "HEAD:tools/flodot",
-            "HEAD:tools/randamer"
+            "HEAD:packaging/build.py"
           )
-          $parts = foreach ($p in $paths) { git rev-parse $p }
-          $hashDirs = @{
-            'Randamer' = '../randamer'
-            'EasyCounter' = '../easycounter'
-            'EasyTasks' = '../easytasks'
-            'EasySeats' = '../easyseats'
-            'EasyScore' = '../easyscore'
-            'EasyTextCounter' = '../easytextcounter'
-            'EasyCore' = '../EasyCore/app'
+          $localMap = @{
+            'EasyCore'                = @('src/easycore_local', 'src/localdata_core', 'resources')
+            'EasyClassLauncher'       = @('src/launcher', 'resources')
+            'EasyClassWebview'        = @('src/webview_service', 'resources')
+            'EasyClassWidgets'        = @('src/widgets_service', 'resources')
+            'EasyClassPackageManager' = @('src/packagemanager', 'resources')
+            'EasyClassUpdater'        = @('src/updater', 'src/localdata_core', 'resources/logo.ico')
+            'Randamer'                = @('src/randamer_app', 'resources')
+            'RandamerBackend'         = @('src/randamer_backend')
+            'EasyCounter'             = @('src/tool_app', 'resources')
+            'EasyTasks'               = @('src/tool_app', 'resources')
+            'EasySeats'               = @('src/tool_app', 'resources')
+            'EasyScore'               = @('src/tool_app', 'resources')
+            'EasyTextCounter'         = @('src/tool_app', 'resources')
+            'FloDot'                  = @('src/flodot_app', 'resources', 'tools/flodot/logo.png', 'tools/flodot/logo.ico')
           }
-          $appName = "${{ matrix.app }}"
-          if ($hashDirs.ContainsKey($appName)) {
-            $extra = Get-ChildItem -Path $hashDirs[$appName] -Recurse -File -ErrorAction SilentlyContinue |
-              Sort-Object FullName |
-              ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
-            $parts += ($extra -join '')
+          if (-not $localMap.ContainsKey($appName)) { throw "未知的构建应用: $appName" }
+          foreach ($p in $localMap[$appName]) { $paths += "HEAD:$p" }
+
+          $parts = @()
+          foreach ($p in $paths) {
+            $val = git rev-parse --verify --quiet $p
+            if ($LASTEXITCODE -ne 0 -or -not $val) { throw "无法解析源码输入: $p" }
+            $parts += "${p}:$val"
           }
-          if ($appName -eq 'EasyCounter') {
-            $assetsHash = Get-ChildItem -Path ../assets -Recurse -File -ErrorAction SilentlyContinue |
-              Sort-Object FullName |
-              ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
-            $parts += ($assetsHash -join '')
+
+          # 上游 EasyClass 仓库输入（Prepare sibling sources 已将其移动到同级目录）。
+          # 目录逐文件取"相对路径 + 内容 SHA256"，上游修改对应文件即触发依赖它的 app 重编。
+          function Get-PathFingerprint([string]$path) {
+            $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+            if (-not $item) { return "<missing>$path" }
+            if ($item.PSIsContainer) {
+              $lines = Get-ChildItem -LiteralPath $path -Recurse -File |
+                Sort-Object FullName |
+                ForEach-Object {
+                  $rel = [IO.Path]::GetRelativePath($item.FullName, $_.FullName).Replace('\', '/')
+                  $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+                  "${rel}=${h}"
+                }
+              return ($lines -join "`n")
+            }
+            return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
           }
-          if ($appName -eq 'EasyCore') {
-            $modelsHash = Get-ChildItem -Path ../EasyCore/models -Recurse -File -ErrorAction SilentlyContinue |
-              Sort-Object FullName |
-              ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
-            $parts += ($modelsHash -join '')
-            $parts += (Get-FileHash ../EasyCore/public/console.html -Algorithm SHA256).Hash
+          $upstreamMap = @{
+            'EasyCore'        = @('../EasyCore/models', '../EasyCore/public/console.html')
+            'Randamer'        = @('../randamer')
+            'RandamerBackend' = @('../randamer/favicon.ico')
+            'EasyCounter'     = @('../easycounter', '../assets')
+            'EasyTasks'       = @('../easytasks')
+            'EasySeats'       = @('../easyseats')
+            'EasyScore'       = @('../easyscore')
+            'EasyTextCounter' = @('../easytextcounter')
           }
-          # LTO 开关纳入 hash：手动构建的 LTO=yes 产物不会覆盖自动构建的 LTO=no 缓存。
+          if ($upstreamMap.ContainsKey($appName)) {
+            foreach ($p in $upstreamMap[$appName]) {
+              $parts += "upstream:${p}:$(Get-PathFingerprint $p)"
+            }
+          }
+
+          # LTO 开关纳入 hash：同一 app 的 LTO=yes/no 产物缓存互不串用。
           $parts += "lto=$env:NUITKA_LTO"
           $combined = $parts -join "`n"
           $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -326,7 +350,7 @@ jobs:
           $hex = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
           $hash = $hex.Substring(0, 20)
           Add-Content -Path $env:GITHUB_OUTPUT -Value "hash=$hash"
-          Write-Host "Source hash for ${{ matrix.app }}: $hash"
+          Write-Host "Source hash for ${appName}: $hash"
 
       # 最终产物缓存：命中即完全跳过 Nuitka 编译（增量构建核心）。
       - name: Restore dist cache
