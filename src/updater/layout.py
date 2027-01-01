@@ -9,8 +9,9 @@
 
 本模块由安装器在释放新文件之前调用（``EasyClassUpdater.exe layout``）：
 
-- :func:`inspect_layout` 只读检测：安装目录位于盘符根目录，或存在**不属于
-  EasyClass 且其中还有子目录**的同级目录（嵌套深度达到 2）即判定有风险；
+- :func:`inspect_layout` 只读检测：安装目录位于盘符根目录、末级目录名不是
+  ``EasyClassDesktop``，或存在**不属于 EasyClass 且其中还有子目录**的同级目录
+  （嵌套深度达到 2）即判定有风险；
 - :func:`repair_layout` 把属于 EasyClass 的内容复制到
   ``<安装目录>\\EasyClassDesktop`` 子目录，随后同步更新快捷方式指向、
   开机自启动与卸载登记，最后清理原位置的自有内容；
@@ -101,6 +102,10 @@ def inspect_layout(install_dir) -> list:
 
     if is_drive_root(root):
         reasons.append('安装目录位于磁盘根目录：%s' % root)
+    elif root.name.lower() != DEFAULT_SUBDIR.lower():
+        # 末级不是独立子目录 EasyClassDesktop：即使是空目录（如 D:\Tools），
+        # 卸载时 [UninstallDelete] 会整目录删除，用户后放入的文件会被连带误删
+        reasons.append('安装目录末级不是独立子目录 %s：%s' % (DEFAULT_SUBDIR, root))
 
     foreign = []
     try:

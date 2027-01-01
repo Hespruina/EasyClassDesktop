@@ -8,11 +8,13 @@
 localdata_core，无第三方依赖。）
 """
 import json
+import shutil
 import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SRC = Path(__file__).resolve().parent.parent.parent / 'src'
 if str(SRC) not in sys.path:
@@ -204,6 +206,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(count['c'], 1)
         # 目录整理仍保留 30 天内日志
         self.assertTrue((self.data_root / 'logs' / 'old.log').exists())
+        # 原子替换的旧备份已删除
+        self.assertFalse(Path(str(self.data_root) + workflow.STAGING_PREV_SUFFIX).exists())
 
     def test_corrupt_without_action_returns_corrupt_code(self):
         corrupt_db(self.data_root / 'data' / 'easyclass_local.db')
@@ -236,6 +240,19 @@ class WorkflowTest(unittest.TestCase):
         code = workflow.run(fresh, '0.0.7')
         self.assertEqual(code, EXIT_OK)
         self.assertEqual(meta_mod.read_version(fresh), '0.0.7')
+
+    def test_swap_failure_keeps_original_intact(self):
+        # 用同名文件占住备份路径，使替换在第一步之前失败；原目录必须完好保留
+        prev = Path(str(self.data_root) + workflow.STAGING_PREV_SUFFIX)
+        prev.write_text('blocker', encoding='utf-8')
+        staging = Path(str(self.data_root) + '_updating')
+        shutil.copytree(self.data_root, staging)
+        with mock.patch.object(workflow.time, 'sleep'), \
+             mock.patch.object(workflow, 'kill_processes'):
+            with self.assertRaises(RuntimeError):
+                workflow._swap(self.data_root, staging)
+        self.assertTrue((self.data_root / 'data' / 'easyclass_local.db').exists())
+        self.assertTrue(staging.is_dir())  # 唯一副本未被清理
 
 
 class CliTest(unittest.TestCase):

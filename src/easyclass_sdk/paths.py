@@ -7,6 +7,13 @@ from pathlib import Path
 
 COMPILED = "__compiled__" in globals()
 
+#: 安装目录与数据根默认末级同名但位置不同，切勿混用：
+#: - 安装目录：%LOCALAPPDATA%\Programs\EasyClassDesktop（install_dir()）
+#: - 数据根：  %LOCALAPPDATA%\EasyClassDesktop（data_root()）
+APP_DIR_NAME = "EasyClassDesktop"
+#: 安装目录相对 LOCALAPPDATA 的子路径
+DEFAULT_INSTALL_SUBPATH = ("Programs", APP_DIR_NAME)
+
 SERVICE_SPECS = {
     "easycore": {"exe": "EasyCore", "runtime": "easycore", "args": ["--daemon"], "title": "EasyCore"},
     # 本地数据核复用云端 EasyCore 业务模块（同一 EasyCore 可执行文件按参数切换入口）
@@ -39,10 +46,11 @@ def local_appdata() -> Path:
 
 
 def data_root() -> Path:
+    """用户数据根（LOCALAPPDATA\\EasyClassDesktop），与安装目录无关。"""
     raw = os.environ.get("EASYCLASS_DATA_DIR")
     if raw:
         return Path(raw).expanduser().resolve()
-    return local_appdata() / "EasyClassDesktop"
+    return local_appdata() / APP_DIR_NAME
 
 
 def runtime_dir() -> Path:
@@ -64,6 +72,7 @@ def app_data_dir() -> Path:
 
 
 def install_dir() -> Path:
+    """程序安装目录（LOCALAPPDATA\\Programs\\EasyClassDesktop），注意不是 data_root()。"""
     raw = os.environ.get("EASYCLASS_INSTALL_DIR")
     if raw:
         return Path(raw).expanduser().resolve()
@@ -80,7 +89,7 @@ def install_dir() -> Path:
             )
             if has_core and has_root_layout:
                 return cand
-    return local_appdata() / "Programs" / "EasyClassDesktop"
+    return local_appdata().joinpath(*DEFAULT_INSTALL_SUBPATH)
 
 
 def apps_dir() -> Path:

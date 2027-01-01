@@ -39,6 +39,8 @@ PROCESS_NAMES = (
 )
 
 STAGING_SUFFIX = '_updating'
+#: 原子替换期间原目录的临时备份名（替换成功并删除旧数据后消失）
+STAGING_PREV_SUFFIX = '_updating_prev'
 #: 目录整理：保留最近 N 天日志
 LOG_RETENTION_DAYS = 30
 
@@ -59,6 +61,21 @@ def _rebuilder_for(path: Path) -> Callable[[Path], None]:
     if name == 'easyclass_local.db':
         return _rebuild_core_db
     return _rebuild_generic
+
+
+def _count_files(root: Path) -> int:
+    """统计目录下文件数，用于复制进度与耗时日志。"""
+    count = 0
+    try:
+        for path in Path(root).rglob('*'):
+            try:
+                if path.is_file():
+                    count += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return count
 
 
 def kill_processes() -> None:
@@ -162,7 +179,22 @@ def run(data_root: Path, target_version: str, corrupt_action: str = '') -> int:
         # ---- 副本准备：原目录全程不动 ----
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
-        shutil.copytree(data_root, staging)
+        total = _count_files(data_root)
+        done = [0]
+        last_log = [time.time()]
+
+        def _copy2(src, dst, *, follow_symlinks=True):
+            shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+            done[0] += 1
+            now = time.time()
+            if done[0] % 200 == 0 or now - last_log[0] >= 5:
+                last_log[0] = now
+                log.info('复制数据副本进度：%d/%d 个文件', done[0], total)
+
+        log.info('准备数据副本：%s（共 %d 个文件）', staging, total)
+        copy_started = time.time()
+        shutil.copytree(data_root, staging, copy_function=_copy2)
+        log.info('数据副本复制完成：%d 个文件，耗时 %.1fs', total, time.time() - copy_started)
 
         # ---- 损坏检测与处置（副本上） ----
         reasons = detect(staging)
@@ -198,17 +230,58 @@ def run(data_root: Path, target_version: str, corrupt_action: str = '') -> int:
         log.info('数据迁移与替换完成：%s（corrupt_action=%s）', data_root, corrupt_action or 'none')
         return EXIT_OK
     except Exception:
-        log.exception('run 执行异常（原目录未动，可安全重试）')
-        _cleanup_staging(Path(str(data_root) + STAGING_SUFFIX))
+        log.exception('run 执行异常（可安全重试）')
+        staging_path = Path(str(data_root) + STAGING_SUFFIX)
+        if data_root.exists():
+            _cleanup_staging(staging_path)
+        else:
+            # 原目录当前不可用：副本可能是唯一数据，绝不能删除
+            log.error('原目录不存在，保留副本供恢复：%s', staging_path)
         return EXIT_ERROR
 
 
+def _same_volume(a: Path, b: Path) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
 def _swap(data_root: Path, staging: Path) -> None:
+    """原子替换：原目录先改名备份 → 副本改名为原目录 → 删除旧备份。
+
+    所有 rename 都在同一父目录内完成（必须同卷，跨卷 rename 会失败）。
+    任一步失败都尽力回滚，绝不先删除原目录再改名副本 —— 否则副本改名失败时
+    原目录已丢，再清理副本会导致数据全部丢失。
+    """
+    data_root = Path(data_root)
+    staging = Path(staging)
+    prev = Path(str(data_root) + STAGING_PREV_SUFFIX)
+    if data_root.parent != staging.parent or not _same_volume(staging, data_root.parent):
+        raise RuntimeError('副本与原目录不在同一卷，拒绝替换：%s' % staging)
     last_error: Optional[Exception] = None
     for attempt in range(3):
         try:
-            shutil.rmtree(data_root)
-            staging.rename(data_root)
+            # 处理上次失败遗留的备份：原目录在则删旧备份，原目录不在则先恢复
+            if prev.exists():
+                if data_root.exists():
+                    shutil.rmtree(prev)
+                else:
+                    prev.rename(data_root)
+            # 1) 原目录 → 备份（此时原目录内容完好，只是改名）
+            data_root.rename(prev)
+            try:
+                # 2) 副本 → 原目录（同卷 rename）
+                staging.rename(data_root)
+            except OSError:
+                # 回滚：把原目录改名回来，重新抛出让外层重试
+                prev.rename(data_root)
+                raise
+            # 3) 新数据已就位，删除旧备份；删不掉只留提示，不影响成功
+            try:
+                shutil.rmtree(prev)
+            except OSError as exc:
+                log.warning('删除旧数据备份失败（可手动清理）：%s（%s）', prev, exc)
             return
         except OSError as exc:
             last_error = exc
@@ -216,8 +289,13 @@ def _swap(data_root: Path, staging: Path) -> None:
             time.sleep(1.0)
             # 目录被占用（杀毒/同步盘）：先重杀一次进程再试
             kill_processes()
-    _cleanup_staging(staging)
-    raise RuntimeError('原子替换失败（数据未丢失，原目录保持原样）：%s' % last_error)
+    # 尽力恢复原目录；数据保留在 prev 或 staging，绝不删除唯一副本
+    if prev.exists() and not data_root.exists():
+        try:
+            prev.rename(data_root)
+        except OSError:
+            log.error('恢复原目录失败，数据保留在 %s 与 %s', prev, staging)
+    raise RuntimeError('原子替换失败（原目录或备份保留，数据未丢失）：%s' % last_error)
 
 
 def _cleanup_staging(staging: Path) -> None:

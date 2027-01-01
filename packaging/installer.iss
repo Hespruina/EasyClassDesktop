@@ -310,16 +310,17 @@ begin
       Result := '数据迁移程序启动失败，安装已终止（原始数据未被改动）。';
       Exit;
     end;
-    if ExitCode <> UpdaterExitOk then
+    if ExitCode = UpdaterExitOk then
+      Exit;
+    if ExitCode <> UpdaterExitCorrupt then
     begin
       Result := '数据迁移程序异常退出（退出码 ' + IntToStr(ExitCode) +
                 '），安装已终止（原始数据未被改动）。';
       Exit;
     end;
-    Exit;
-  end;
-
-  if ExitCode <> UpdaterExitCorrupt then
+    // 返回 10：自检后数据状态发生变化被判定损坏，按下方损坏处置流程继续
+  end
+  else if ExitCode <> UpdaterExitCorrupt then
   begin
     // 自身异常：交互式询问，静默一律终止
     if WizardSilent then

@@ -415,9 +415,108 @@ def app_version() -> str:
     return match.group(1)
 
 
+def _iss_section(text: str, name: str) -> str:
+    """提取 installer.iss 中 [name] 段的正文（不含标题行）。"""
+    lines = []
+    in_section = False
+    want = "[" + name + "]"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped.lower() == want.lower()
+            continue
+        if in_section:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _iss_directive(text: str, key: str) -> str:
+    match = re.search(r"^\s*" + re.escape(key) + r"\s*=\s*(.+?)\s*$", text, re.MULTILINE)
+    return match.group(1).strip() if match else ""
+
+
+def validate_contracts(iss_text=None):
+    """构建期契约校验：installer.iss 与 Python 侧的手工同步项必须一致。
+
+    包括：进程清单（[UninstallRun] taskkill vs workflow.PROCESS_NAMES）、
+    updater 退出码常量、安装目录/数据根/迁移子目录名与 AppId。
+    不一致直接终止构建，避免运行时静默走错分支或漏杀进程。
+    """
+    if iss_text is None:
+        iss_text = (ROOT / "packaging" / "installer.iss").read_text(encoding="utf-8")
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
+    from easyclass_sdk import paths as sdk_paths
+    from updater import (EXIT_CORRUPT, EXIT_ERROR, EXIT_LAYOUT_CANCELLED,
+                         EXIT_LAYOUT_REPAIRED, EXIT_LAYOUT_UNSAFE, EXIT_OK,
+                         EXIT_REPAIR_FAILED)
+    from updater import layout, workflow
+
+    problems = []
+
+    # 1) 进程清单：[UninstallRun] 的 taskkill /IM 与 workflow.PROCESS_NAMES 一致
+    uninstall_section = _iss_section(iss_text, "UninstallRun")
+    iss_procs = re.findall(r'/IM\s+"?([^\s"/]+\.exe)"?', uninstall_section, re.IGNORECASE)
+    py_procs = list(workflow.PROCESS_NAMES)
+    if len(iss_procs) != len(set(iss_procs)):
+        problems.append("installer.iss [UninstallRun] 存在重复的 taskkill 进程名")
+    if set(iss_procs) != set(py_procs):
+        missing = sorted(set(py_procs) - set(iss_procs))
+        extra = sorted(set(iss_procs) - set(py_procs))
+        problems.append("进程清单不一致：iss 缺少 %s，python 缺少 %s" % (missing, extra))
+
+    # 2) 退出码常量
+    expected_codes = {
+        "UpdaterExitOk": EXIT_OK,
+        "UpdaterExitCorrupt": EXIT_CORRUPT,
+        "UpdaterExitRepairFailed": EXIT_REPAIR_FAILED,
+        "UpdaterExitError": EXIT_ERROR,
+        "UpdaterExitLayoutCancelled": EXIT_LAYOUT_CANCELLED,
+        "UpdaterExitLayoutRepaired": EXIT_LAYOUT_REPAIRED,
+        "UpdaterExitLayoutUnsafe": EXIT_LAYOUT_UNSAFE,
+    }
+    code_section = _iss_section(iss_text, "Code")
+    actual_codes = {name: int(value) for name, value in re.findall(
+        r"\b(UpdaterExit\w+)\s*=\s*(\d+)\s*;", code_section)}
+    for name, val in expected_codes.items():
+        if actual_codes.get(name) != val:
+            problems.append("退出码不一致：iss %s=%s，python=%s"
+                            % (name, actual_codes.get(name), val))
+    extra_codes = sorted(set(actual_codes) - set(expected_codes))
+    if extra_codes:
+        problems.append("iss 存在未登记的退出码常量：%s" % "、".join(extra_codes))
+
+    # 3) 目录名与路径：安装目录 / 数据根 / 迁移子目录
+    app_dir = sdk_paths.APP_DIR_NAME
+    if layout.DEFAULT_SUBDIR.lower() != app_dir.lower():
+        problems.append("迁移子目录名不一致：layout.DEFAULT_SUBDIR=%s，paths.APP_DIR_NAME=%s"
+                        % (layout.DEFAULT_SUBDIR, app_dir))
+    default_dir = _iss_directive(iss_text, "DefaultDirName")
+    default_norm = default_dir.replace("/", "\\").rstrip("\\").lower()
+    if not default_norm.endswith(("programs\\" + app_dir).lower()):
+        problems.append("installer.iss DefaultDirName 不是 <localappdata>\\Programs\\%s：%r"
+                        % (app_dir, default_dir))
+    m = re.search(
+        r"function\s+DataRootDir\s*\(\s*\)\s*:\s*String\s*;.*?ExpandConstant\('([^']+)'\)",
+        iss_text, re.DOTALL | re.IGNORECASE)
+    data_root_expr = m.group(1) if m else ""
+    if not data_root_expr.replace("/", "\\").rstrip("\\").lower().endswith("\\" + app_dir.lower()):
+        problems.append("installer.iss DataRootDir 末级不是 %s：%r" % (app_dir, data_root_expr))
+    if default_norm and default_norm == data_root_expr.replace("/", "\\").rstrip("\\").lower():
+        problems.append("installer.iss 安装目录与数据根不能相同：%s" % default_dir)
+
+    # 4) AppId
+    if layout.APP_ID not in iss_text:
+        problems.append("installer.iss 的 AppId 与 layout.APP_ID 不一致")
+
+    if problems:
+        raise SystemExit("构建契约校验失败：\n  - " + "\n  - ".join(problems))
+
+
 def build_installer():
     if not ISCC.exists():
         raise SystemExit(f"未找到 Inno Setup 编译器: {ISCC}")
+    validate_contracts()
     version = app_version()
     run([str(ISCC), f"/DMyAppVersion={version}", str(ROOT / "packaging" / "installer.iss")])
     outputs = sorted(DIST.glob("EasyClassDesktop-Setup-*.exe"))
@@ -443,6 +542,8 @@ def main(argv=None):
     parser.add_argument("--skip-installer", action="store_true")
     parser.add_argument("--skip-assemble", action="store_true")
     args = parser.parse_args(argv)
+
+    validate_contracts()
 
     names = [n.strip() for n in args.only.split(",") if n.strip()]
     if not args.skip_build:

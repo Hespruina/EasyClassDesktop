@@ -32,7 +32,7 @@ def make_install(root: Path):
 
 class InspectLayoutTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='updater_layout_'))
+        self.root = Path(tempfile.mkdtemp(prefix='updater_layout_')) / 'EasyClassDesktop'
 
     def test_clean_layout(self):
         make_install(self.root)
@@ -59,6 +59,16 @@ class InspectLayoutTest(unittest.TestCase):
     def test_drive_root_detected(self):
         self.assertTrue(layout.is_drive_root(Path('D:/')))
         self.assertFalse(layout.is_drive_root(self.root))
+
+    def test_non_standard_dir_name_is_risky(self):
+        # 即使目录里没有外部子目录（如 D:\Tools 或 D:\Tools 只有散文件），
+        # 末级不是 EasyClassDesktop 也会被卸载整目录删除，必须判定风险
+        tools = Path(tempfile.mkdtemp(prefix='updater_tools_')) / 'Tools'
+        make_install(tools)
+        (tools / 'notes.txt').write_text('x', encoding='utf-8')
+        reasons = layout.inspect_layout(tools)
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertIn('EasyClassDesktop', reasons[0])
 
 
 class RewriteTextTest(unittest.TestCase):
@@ -169,7 +179,7 @@ class RunLayoutFlowTest(unittest.TestCase):
         (self.root / 'Other' / 'sub').mkdir(parents=True)
 
     def test_clean_dir_returns_ok(self):
-        clean = Path(tempfile.mkdtemp(prefix='updater_clean_'))
+        clean = Path(tempfile.mkdtemp(prefix='updater_clean_')) / 'EasyClassDesktop'
         make_install(clean)
         self.assertEqual(layout.run_layout(clean), EXIT_OK)
 
