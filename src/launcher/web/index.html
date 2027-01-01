@@ -40,6 +40,8 @@ a{color:var(--accent);text-decoration:none}
 .account-chip:hover{border-color:var(--accent-line);background:var(--surface-3)}
 .account-avatar{width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;background:var(--accent-tint);color:var(--accent);border:1px solid var(--accent-line)}
 .account-chip.guest .account-avatar{background:var(--warning-tint);color:var(--warning);border-color:rgba(217,164,65,.35)}
+.account-chip.offline{border-color:rgba(217,164,65,.45)}
+.account-chip.offline .account-sub{color:var(--warning)}
 .account-name{font-size:12.5px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .account-sub{font-size:11px;color:var(--text-faint)}
 
@@ -171,11 +173,18 @@ a{color:var(--accent);text-decoration:none}
     if(!state || !state.account) return;
     const u = state.account;
     const guest = !!u.is_guest;
-    const name = u.name || u.username || '游客';
+    const offline = u.cloud_connected === false;
+    const name = u.name || u.username || (guest ? '游客' : '用户');
     $('accountChip').classList.toggle('guest', guest);
+    $('accountChip').classList.toggle('offline', offline);
     $('accountAvatar').textContent = name.slice(0,1).toUpperCase();
     $('accountName').textContent = name;
-    $('accountSub').textContent = guest ? '游客 · 点击登录' : '@' + (u.username || '');
+    if(guest){
+      $('accountSub').textContent = offline ? '游客 · 云端不可达' : '游客 · 点击登录';
+    } else {
+      // 已登录账号在离线/云端不可达时仍显示账号本身，仅标注离线状态
+      $('accountSub').textContent = offline ? '离线 · @' + (u.username || '') : '@' + (u.username || '');
+    }
   }
 
   function taskFor(packageId){

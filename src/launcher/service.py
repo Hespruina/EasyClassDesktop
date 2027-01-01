@@ -629,13 +629,13 @@ class LauncherService:
                 return dict(self._account_cache)
         try:
             user = easycore.get_user_info(timeout=timeout)
-        except Exception:
-            user = {
-                "user_id": 0,
-                "name": "游客",
-                "username": "guest",
-                "is_guest": True,
-            }
+        except Exception as exc:  # noqa: BLE001
+            # 本地 EasyCore 暂时不可达（如重启中）：保留上次已知账号，不回落成游客
+            log.debug("读取本地账号信息失败，沿用缓存: %s", exc)
+            with self._lock:
+                cached = dict(self._account_cache)
+                cached["cloud_connected"] = False
+            return cached
         with self._lock:
             self._account_cache = dict(user)
             self._account_cache_at = time.time()
@@ -970,6 +970,7 @@ class LauncherService:
                     account.get("username"),
                     account.get("name"),
                     bool(account.get("is_guest")),
+                    account.get("cloud_connected"),
                 )
                 if key != last_key:
                     last_key = key

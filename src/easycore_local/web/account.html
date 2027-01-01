@@ -167,7 +167,7 @@ button{font-family:inherit;cursor:pointer}
       <div class="profile">
         <div class="avatar" id="avatarText">U</div>
         <div style="min-width:0">
-          <div class="profile-name"><span id="displayName">-</span><span class="badge ok">云端账号已登录</span></div>
+          <div class="profile-name"><span id="displayName">-</span><span class="badge ok" id="userBadge">云端账号已登录</span></div>
           <div class="profile-meta" id="userMeta">@-</div>
           <div class="profile-meta" id="userEmail" style="font-family:var(--font-ui);margin-top:4px"></div>
         </div>
@@ -203,13 +203,31 @@ button{font-family:inherit;cursor:pointer}
     else if(params.get('login') === 'success') setMsg('云端账号登录成功，登录态已同步到本地 EasyCore', 'ok');
   }
 
+  let cloudOffline = false;
+  let lastUserRendered = false;
+
+  function updateUserBadge(){
+    const badge = $('userBadge');
+    if(!badge) return;
+    if(cloudOffline){
+      badge.textContent = '离线 · 最近同步账号';
+      badge.className = 'badge guest';
+    } else {
+      badge.textContent = '云端账号已登录';
+      badge.className = 'badge ok';
+    }
+  }
+
   function renderStatus(data){
     if(!data) return;
-    if(data.cloud_connected === false){
+    cloudOffline = data.cloud_connected === false;
+    if(cloudOffline){
       $('cloudText').textContent = '云端不可达';
     } else {
       $('cloudText').textContent = data.logged_in ? '云端账号已登录' : '云端服务正常';
     }
+    updateUserBadge();
+    if(lastUserRendered) renderGuestMeta();
   }
 
   async function refreshHealth(){
@@ -221,13 +239,20 @@ button{font-family:inherit;cursor:pointer}
     }
   }
 
+  function renderGuestMeta(){
+    $('guestMeta').textContent = cloudOffline
+      ? '当前离线，未能连接云端，登录状态暂无法验证；云端恢复后会自动刷新'
+      : '当前为游客会话 · 登录云端账号后可使用云名单等云端功能';
+  }
+
   function renderUser(user){
     $('loadingRow').style.display = 'none';
+    lastUserRendered = true;
     const guest = !user || !!user.is_guest;
     $('guestView').style.display = guest ? '' : 'none';
     $('userView').style.display = guest ? 'none' : '';
     if(guest){
-      $('guestMeta').textContent = '当前为游客会话 · 登录云端账号后可使用云名单等云端功能';
+      renderGuestMeta();
       return;
     }
     const name = user.name || user.display_name || user.username || '用户';
@@ -235,6 +260,7 @@ button{font-family:inherit;cursor:pointer}
     $('avatarText').textContent = name.slice(0, 1).toUpperCase();
     $('userMeta').textContent = '@' + (user.username || '-');
     $('userEmail').textContent = user.email ? ('邮箱：' + user.email) : '未设置邮箱';
+    updateUserBadge();
   }
 
   async function refreshUser(){
@@ -242,9 +268,14 @@ button{font-family:inherit;cursor:pointer}
     try {
       const res = await fetch('/api/user/info', {credentials:'same-origin'});
       const data = await res.json();
+      if(data && typeof data.cloud_connected === 'boolean'){
+        cloudOffline = data.cloud_connected === false;
+      }
       renderUser(data.user || null);
     } catch(e) {
-      renderUser(null);
+      // 本地服务异常时不要把已登录账号显示成未登录/游客
+      if(!lastUserRendered) $('loadingRow').style.display = 'none';
+      setMsg('读取账号状态失败，请稍后重试', 'error');
     }
     refreshHealth();
   }

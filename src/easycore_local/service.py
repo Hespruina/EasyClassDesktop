@@ -32,6 +32,9 @@ log = logging.getLogger("easycore_local")
 APP_VERSION = __version__
 CLOUD_CONNECT_TIMEOUT = 5.0
 CLOUD_TIMEOUT = 15.0
+# 有本地用户缓存时的后台云端校验间隔：成功 30s，失败 15s 冷却，避免离线时反复打网络
+USER_REFRESH_TTL = 30.0
+USER_REFRESH_FAIL_COOLDOWN = 15.0
 
 
 def _probe_cloud_login_base(base: str, timeout: float = 2.5) -> bool:
@@ -228,6 +231,8 @@ class LocalCoreState:
         self._last_cloud_error = None
         self._cloud_connected = None
         self._prefer_http_next = False
+        self._user_refresh_inflight = False
+        self._user_refresh_not_before = 0.0
         self._tools_count = 0
         self.randamer_relay = None
         self.ws_hub = WsHub()
@@ -458,15 +463,27 @@ class LocalCoreState:
         return status, data
 
     # ---------- 云端账号 ----------
-    def _fallback_user(self):
-        cached = self.get_setting("cloud_user_json")
-        if cached:
-            try:
-                user = json.loads(cached)
+    def _load_cached_user(self):
+        """读取上次成功同步并落盘的云端用户（只读本地设置表，不访问云端）。"""
+        try:
+            raw = self.get_setting("cloud_user_json")
+            if raw:
+                user = json.loads(raw)
                 if isinstance(user, dict):
                     return user
-            except Exception:
-                pass
+        except Exception:
+            pass
+        return None
+
+    def _fallback_user(self):
+        """云端不可达时的兜底：优先返回内存/落盘的最近用户，绝不把已登录账号改写成游客。"""
+        with self._lock:
+            cached = self._user_cache[1] if isinstance(self._user_cache, tuple) else None
+        if isinstance(cached, dict):
+            return dict(cached)
+        cached = self._load_cached_user()
+        if isinstance(cached, dict):
+            return cached
         return dict(GUEST_USER)
 
     @staticmethod
@@ -491,25 +508,30 @@ class LocalCoreState:
         if changed and self.ws_hub.has_clients():
             self.ws_hub.broadcast("status", self.health_payload())
 
+    def cloud_connected(self):
+        """云端当前是否可达：长连接在线，或最近一次 HTTP 探测成功（None 表示尚未探测）。"""
+        link = self.cloud_link
+        if link is not None and link.connected:
+            return True
+        return self._cloud_connected
+
     def cached_user(self):
         with self._lock:
             cached = self._user_cache[1] if isinstance(self._user_cache, tuple) else None
         if isinstance(cached, dict):
             return cached
-        try:
-            raw = self.get_setting("cloud_user_json")
-            if raw:
-                user = json.loads(raw)
-                if isinstance(user, dict):
-                    return user
-        except Exception:
-            pass
+        cached = self._load_cached_user()
+        if isinstance(cached, dict):
+            # 回填内存缓存（ts=0 表示尚未经云端验证），避免 /health 反复读数据库
+            with self._lock:
+                if self._user_cache[1] is None:
+                    self._user_cache = (0.0, cached)
+            return cached
         return dict(GUEST_USER)
 
     def health_payload(self):
         link = self.cloud_link
-        cached = self._user_cache[1] if isinstance(self._user_cache, tuple) else None
-        user = cached if isinstance(cached, dict) else GUEST_USER
+        user = self.cached_user()
         return {
             "status": "ok",
             "ok": True,
@@ -519,6 +541,7 @@ class LocalCoreState:
             "pid": os.getpid(),
             "tools": int(self._tools_count or 0),
             "cloud_base": self._cloud_base_fast(),
+            # 离线时沿用最近一次同步的本地账号缓存，不把已登录账号判成未登录
             "logged_in": not bool(user.get("is_guest", True)),
             "cloud_connected": self._cloud_connected,
             "cloud_link_connected": bool(link and link.connected),
@@ -547,11 +570,89 @@ class LocalCoreState:
                 self._user_cache = (0.0, None)
             self._publish_user(dict(GUEST_USER))
 
+    def _fetch_cloud_user(self, timeout: float = CLOUD_TIMEOUT):
+        """向云端拉取当前用户并落盘。
+
+        返回 (ok, user, rejected)：ok=True 表示云端给出了明确答复并已更新缓存；
+        rejected=True 表示云端明确拒绝当前凭证（401/403）；其余失败一律视为网络/服务不可达，
+        此时保留本地已有账号缓存，绝不改写成游客。
+        """
+        try:
+            status, data = self._cloud_request("GET", "/api/user/info", timeout=timeout, hedge=True)
+        except Exception as exc:  # noqa: BLE001
+            self._last_cloud_error = str(exc)
+            self._set_cloud_connected(False)
+            log.warning("读取云端用户信息失败: %s", exc)
+            return False, None, False
+        if status in (401, 403):
+            self._last_cloud_error = f"云端返回异常状态: {status}"
+            self._set_cloud_connected(True)
+            return False, None, True
+        if status == 200 and isinstance(data, dict) and isinstance(data.get("user"), dict):
+            self._last_cloud_error = None
+            self._set_cloud_connected(True)
+            user = data["user"]
+            self._save_user(user)
+            return True, user, False
+        self._last_cloud_error = f"云端返回异常状态: {status}"
+        return False, None, False
+
+    def _clear_cloud_identity(self):
+        """云端明确判定凭证失效时清理本地登录态并广播游客。"""
+        self.delete_setting("cloud_device_token")
+        self.delete_setting("cloud_session_id")
+        self.delete_setting("cloud_cookie_name")
+        self.delete_setting("cloud_user_json")
+        with self._lock:
+            self._user_cache = (0.0, None)
+            self._user_refresh_not_before = 0.0
+        self._publish_user(dict(GUEST_USER))
+
+    def _refresh_user_async(self):
+        """已有本地账号缓存时后台刷新云端登录态，避免离线/慢网阻塞请求线程。"""
+        now = time.time()
+        with self._lock:
+            if self._user_refresh_inflight or now < self._user_refresh_not_before:
+                return
+            self._user_refresh_inflight = True
+
+        def _worker():
+            try:
+                ok, _user, rejected = self._fetch_cloud_user(timeout=CLOUD_TIMEOUT)
+                with self._lock:
+                    if ok:
+                        self._user_refresh_not_before = time.time() + USER_REFRESH_TTL
+                    elif rejected:
+                        self._user_refresh_not_before = 0.0
+                    else:
+                        self._user_refresh_not_before = time.time() + USER_REFRESH_FAIL_COOLDOWN
+                if rejected:
+                    self._clear_cloud_identity()
+            except Exception:
+                log.exception("后台刷新云端用户失败")
+                with self._lock:
+                    self._user_refresh_not_before = time.time() + USER_REFRESH_FAIL_COOLDOWN
+            finally:
+                with self._lock:
+                    self._user_refresh_inflight = False
+
+        threading.Thread(target=_worker, name="easycore-user-refresh", daemon=True).start()
+
     def get_user(self, force: bool = False, use_link: bool = True):
-        """返回云端当前用户（未登录云端时自动获得云端游客会话）。"""
+        """返回云端当前用户。
+
+        云端不可达时返回最近一次同步的账号（内存缓存优先，其次落盘的 cloud_user_json），
+        不把已登录账号改写成游客；只有云端明确返回游客、凭证被拒绝或主动登出时才切回游客。
+        """
         now = time.time()
         with self._lock:
             ts, cached = self._user_cache
+            if cached is None:
+                disk_user = self._load_cached_user()
+                if isinstance(disk_user, dict):
+                    cached = disk_user
+                    ts = 0.0
+                    self._user_cache = (ts, cached)
         if not force and cached is not None and now - ts < 1.5:
             return cached
 
@@ -574,29 +675,39 @@ class LocalCoreState:
                         self.apply_link_user(None)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("通过云端长连接获取用户失败：%s", exc)
+            if cached is not None:
+                # 已有本地账号：立即返回缓存并触发后台刷新，离线时界面不再等待网络超时
+                self._refresh_user_async()
+                return cached
 
-        try:
-            status, data = self._cloud_request("GET", "/api/user/info", timeout=CLOUD_TIMEOUT, hedge=True)
-            self._last_cloud_error = None
-            self._set_cloud_connected(True)
-            if status == 200 and isinstance(data, dict) and isinstance(data.get("user"), dict):
-                user = data["user"]
-                self._save_user(user)
-                return user
-            self._last_cloud_error = f"云端返回异常状态: {status}"
-        except Exception as exc:  # noqa: BLE001
-            self._last_cloud_error = str(exc)
-            self._set_cloud_connected(False)
-            log.warning("读取云端用户信息失败: %s", exc)
-        user = self._fallback_user()
+        if not force:
+            # 本地没有任何账号缓存（首次启动）：先同步获取一次，同时领取云端游客会话
+            with self._lock:
+                if self._user_refresh_inflight or now < self._user_refresh_not_before:
+                    return self._fallback_user()
+                self._user_refresh_inflight = True
+            try:
+                ok, user, rejected = self._fetch_cloud_user(timeout=CLOUD_TIMEOUT)
+            finally:
+                with self._lock:
+                    self._user_refresh_inflight = False
+        else:
+            ok, user, rejected = self._fetch_cloud_user(timeout=CLOUD_TIMEOUT)
+        if ok:
+            with self._lock:
+                self._user_refresh_not_before = time.time() + USER_REFRESH_TTL
+            return user
+        if rejected:
+            self._clear_cloud_identity()
+            return dict(GUEST_USER)
         with self._lock:
-            self._user_cache = (time.time(), user)
-        self._publish_user(user)
-        return user
+            self._user_refresh_not_before = time.time() + USER_REFRESH_FAIL_COOLDOWN
+        return self._fallback_user()
 
     def invalidate_user_cache(self):
         with self._lock:
             self._user_cache = (0.0, None)
+            self._user_refresh_not_before = 0.0
 
     def _notify_link_session_changed(self):
         link = self.cloud_link
@@ -714,9 +825,11 @@ class LocalCoreState:
         return user
 
     def _adopt_cloud_session(self, fallback_user=None):
-        """云端已通过 Set-Cookie 下发新会话后，同步本地缓存的云端用户信息。"""
+        """云端已通过 Set-Cookie / device token 下发新会话后，同步本地缓存的云端用户信息。"""
         self._prefer_http_next = True
-        user = self.get_user(force=True, use_link=False)
+        ok, user, _rejected = self._fetch_cloud_user(timeout=CLOUD_TIMEOUT)
+        if not ok:
+            user = None
         if (not isinstance(user, dict) or user.get("is_guest")) and isinstance(fallback_user, dict):
             raw = dict(fallback_user)
             uid = raw.get("user_id", raw.get("id", 0))
@@ -732,6 +845,11 @@ class LocalCoreState:
                 "is_sub": bool(raw.get("is_sub", False)),
             }
             self._save_user(user)
+        if not isinstance(user, dict):
+            user = self._fallback_user()
+        if isinstance(user, dict) and not user.get("is_guest"):
+            with self._lock:
+                self._user_refresh_not_before = time.time() + USER_REFRESH_TTL
         self._notify_link_session_changed()
         return user
 
@@ -1133,7 +1251,7 @@ def create_app(state: LocalCoreState) -> Flask:
     @app.route("/api/user/info")
     def user_info():
         user = state.get_user()
-        return jsonify({"success": True, "user": user})
+        return jsonify({"success": True, "user": user, "cloud_connected": state.cloud_connected()})
 
     @app.route("/api/user")
     def user():

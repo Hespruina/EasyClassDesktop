@@ -133,7 +133,8 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 
 #### 2. 账号与云端连接
 
-- 本地 EasyCore 只保存云端登录后获得的会话 Cookie（SQLite 设置表），用户信息带短时缓存，并通过 `CloudLink` 与云端 `/api/desktop/ws` 保持专用 WebSocket 长连接：20 秒应用级心跳，云端主动推送用户信息与登录态变化，离线期间业务请求排队等待重连。
+- 本地 EasyCore 只保存云端登录后获得的会话凭证（device token 或会话 Cookie，SQLite 设置表），并把最近一次同步的云端用户信息落盘缓存；通过 `CloudLink` 与云端 `/api/desktop/ws` 保持专用 WebSocket 长连接：20 秒应用级心跳，云端主动推送用户信息与登录态变化，离线期间业务请求排队等待重连。
+- 离线登录态：云端不可达或请求超时/失败时，本地账号接口返回最近一次同步并落盘的账号（标注 `cloud_connected: false`），不会把已登录账号改写成游客/未登录；已有本地账号缓存时，云端登录态刷新改为后台异步（成功 30 秒、失败 15 秒冷却），不阻塞界面请求。只有云端明确返回游客、明确拒绝凭证（401/403）、长连接判定会话失效或用户主动登出时，才清理登录态并切回游客。
 - 登录方式：
   - **浏览器 SSO**：`/api/cloud/login` 生成云端授权地址，Webview 打开登录窗口；`rewrite_cloud_login_navigation` 在导航阶段把 SSO 的 `redirect_uri` 固定为主域名，并把主站 `/easycore/callback` 回跳改写为备用域名，避免主站超时导致登录卡住。回调由本地 EasyCore `/api/cloud/auth/callback` 完成换取会话。
   - **子用户登录**：`POST /api/cloud/login/subuser`，用户名 + 密码转发云端。
