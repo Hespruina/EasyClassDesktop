@@ -10,8 +10,8 @@
 本模块由安装器在释放新文件之前调用（``EasyClassUpdater.exe layout``）：
 
 - :func:`inspect_layout` 只读检测：安装目录位于盘符根目录、末级目录名不是
-  ``EasyClassDesktop``，或存在**不属于 EasyClass 且其中还有子目录**的同级目录
-  （嵌套深度达到 2）即判定有风险；
+  ``EasyClassDesktop``，或存在**任何不属于 EasyClass 的条目**（卸载会整目录
+  删除 ``{app}``，用户放进来的文件同样会被连带删掉）即判定有风险；
 - :func:`repair_layout` 把属于 EasyClass 的内容复制到
   ``<安装目录>\\EasyClassDesktop`` 子目录，随后同步更新快捷方式指向、
   开机自启动与卸载登记，最后清理原位置的自有内容；
@@ -52,6 +52,8 @@ OWNED_DIRS = frozenset({
 OWNED_FILES = frozenset({'license'})
 #: Inno Setup 生成的卸载器文件前缀（unins000.exe / .dat / .msg）
 OWNED_FILE_PREFIXES = ('unins',)
+#: Windows 自己生成、可随时重建的系统文件：不算用户数据，不触发风险
+IGNORED_SYSTEM_FILES = frozenset({'desktop.ini', 'thumbs.db'})
 
 #: 与 installer.iss 的 AppId / 自启动登记保持一致的注册表位置
 APP_ID = '{8E4B6F2A-5C3D-4A1E-9F60-7B2C1D9E4A55}'
@@ -75,19 +77,6 @@ def is_drive_root(path) -> bool:
         return p.parent == p
     except Exception:
         return False
-
-
-def _has_subdirectory(path: Path) -> bool:
-    try:
-        for child in path.iterdir():
-            try:
-                if child.is_dir():
-                    return True
-            except OSError:
-                continue
-    except OSError:
-        return False
-    return False
 
 
 def inspect_layout(install_dir) -> list:
@@ -114,20 +103,22 @@ def inspect_layout(install_dir) -> list:
         entries = []
     for child in entries:
         name = child.name.lower()
+        if name in IGNORED_SYSTEM_FILES:
+            continue
         try:
-            if not child.is_dir():
-                continue
+            is_dir = child.is_dir()
         except OSError:
             continue
-        if name in OWNED_DIRS:
+        if is_dir and name in OWNED_DIRS:
             continue
-        if _has_subdirectory(child):
-            foreign.append(child.name)
+        if not is_dir and _is_owned_name(child.name):
+            continue
+        foreign.append(child.name)
     if foreign:
         listed = '、'.join(foreign[:5])
         if len(foreign) > 5:
             listed += ' 等 %d 个' % len(foreign)
-        reasons.append('安装目录下存在不属于 EasyClass 且包含子目录的文件夹：%s' % listed)
+        reasons.append('安装目录下存在不属于 EasyClass 的文件或文件夹：%s' % listed)
     return reasons
 
 
@@ -206,7 +197,8 @@ def _owned_children(root: Path):
     for child in children:
         low = child.name.lower()
         try:
-            if child.is_dir() and not child.is_symlink() and low in OWNED_DIRS:
+            # 符号链接目录也纳入（否则该部分会滞留在旧位置）；复制时按链接指向的内容搬运
+            if child.is_dir() and low in OWNED_DIRS:
                 dirs.append(child)
             elif child.is_file() and (low in OWNED_FILES
                                       or low.startswith(OWNED_FILE_PREFIXES)):
@@ -217,28 +209,44 @@ def _owned_children(root: Path):
 
 
 def _copy_owned(root: Path, target: Path):
-    """复制自有内容到 target；失败时回滚 target，返回原位置条目列表。"""
+    """复制自有内容到 target，返回原位置条目列表。
+
+    - target 不存在 / 是空目录：新建后复制，中途失败回滚删除本次新建的 target；
+    - target 已存在且只含 EasyClass 自有条目：视为上次迁移被中断的残留，逐项
+      合并覆盖后续传（幂等，可重试）；失败时保留目标便于再次续传；
+    - target 含非自有条目或无法访问：拒绝并抛错。
+
+    任何情况下原位置内容都不会被本函数删除或改动。
+    """
     dirs, files = _owned_children(root)
     sources = dirs + files
     if not sources:
         raise RuntimeError('未在 %s 中找到 EasyClass 安装内容' % root)
-    if target.exists():
+    existed = target.exists()
+    if existed:
         try:
-            if any(target.iterdir()):
-                raise RuntimeError('目标子目录已存在且非空：%s' % target)
+            children = list(target.iterdir())
         except OSError as exc:
             raise RuntimeError('无法访问目标子目录 %s：%s' % (target, exc)) from exc
-        target.rmdir()
-    target.mkdir(parents=False, exist_ok=False)
+        foreign = [child.name for child in children if not _is_owned_name(child.name)]
+        if foreign:
+            raise RuntimeError('目标子目录已存在非 EasyClass 内容：%s（%s）'
+                               % (target, '、'.join(foreign[:5])))
+        if not children:
+            target.rmdir()  # 空目录：删掉后按新建处理
+            existed = False
+    if not target.exists():
+        target.mkdir(parents=False, exist_ok=False)
     try:
         for src in sources:
             dst = target / src.name
             if src.is_dir():
-                shutil.copytree(src, dst, symlinks=True)
+                shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
             else:
                 shutil.copy2(src, dst)
     except Exception:
-        shutil.rmtree(target, ignore_errors=True)
+        if not existed:
+            shutil.rmtree(target, ignore_errors=True)
         raise
     return sources
 
@@ -247,7 +255,9 @@ def _remove_owned_sources(sources):
     warnings = []
     for src in sources:
         try:
-            if src.is_dir():
+            if src.is_symlink():
+                src.unlink()  # 只移除链接本身，链接目标的数据不动
+            elif src.is_dir():
                 shutil.rmtree(src)
             else:
                 src.unlink()

@@ -38,11 +38,14 @@ class InspectLayoutTest(unittest.TestCase):
         make_install(self.root)
         self.assertEqual(layout.inspect_layout(self.root), [])
 
-    def test_foreign_dir_without_subdir_is_not_risky(self):
+    def test_foreign_dir_without_subdir_is_risky(self):
+        # 卸载 [UninstallDelete] 会整目录删除 {app}：外部目录即使只含散文件也会被连带删除
         make_install(self.root)
         (self.root / 'Notes').mkdir()
         (self.root / 'Notes' / 'readme.txt').write_text('x', encoding='utf-8')
-        self.assertEqual(layout.inspect_layout(self.root), [])
+        reasons = layout.inspect_layout(self.root)
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertIn('Notes', reasons[0])
 
     def test_foreign_dir_with_subdir_is_risky(self):
         make_install(self.root)
@@ -51,9 +54,17 @@ class InspectLayoutTest(unittest.TestCase):
         self.assertEqual(len(reasons), 1, reasons)
         self.assertIn('MyProject', reasons[0])
 
-    def test_foreign_file_ignored(self):
+    def test_foreign_file_is_risky(self):
         make_install(self.root)
         (self.root / 'random.txt').write_text('x', encoding='utf-8')
+        reasons = layout.inspect_layout(self.root)
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertIn('random.txt', reasons[0])
+
+    def test_system_files_ignored(self):
+        # Windows 自己生成的可重建文件不算用户数据
+        make_install(self.root)
+        (self.root / 'desktop.ini').write_text('x', encoding='utf-8')
         self.assertEqual(layout.inspect_layout(self.root), [])
 
     def test_drive_root_detected(self):
@@ -67,8 +78,8 @@ class InspectLayoutTest(unittest.TestCase):
         make_install(tools)
         (tools / 'notes.txt').write_text('x', encoding='utf-8')
         reasons = layout.inspect_layout(tools)
-        self.assertEqual(len(reasons), 1, reasons)
-        self.assertIn('EasyClassDesktop', reasons[0])
+        self.assertTrue(any('EasyClassDesktop' in reason for reason in reasons), reasons)
+        self.assertTrue(any('notes.txt' in reason for reason in reasons), reasons)
 
 
 class RewriteTextTest(unittest.TestCase):
@@ -171,6 +182,23 @@ class RepairLayoutTest(unittest.TestCase):
         self.assertTrue((self.root / 'EasyClassLauncher' / 'EasyClassLauncher.exe').is_file())
         self.assertTrue((target / 'keep.txt').is_file())
 
+    def test_resume_after_interrupted_migration(self):
+        # 上次迁移复制了一部分后中断：目标非空但只含自有条目 → 允许合并续传
+        make_install(self.root)
+        target = self.root / 'EasyClassDesktop'
+        (target / 'EasyClassLauncher').mkdir(parents=True)
+        (target / 'EasyClassLauncher' / 'EasyClassLauncher.exe').write_bytes(b'MZ')
+        foreign = self.root / 'Other' / 'sub'
+        foreign.mkdir(parents=True)
+        result = layout.repair_layout(self.root, kill=False,
+                                      update_links=False, update_reg=False)
+        self.assertEqual(Path(result['install_dir']), target)
+        for rel in ('EasyClassLauncher/EasyClassLauncher.exe', 'EasyCore/EasyCore.exe',
+                    'apps/FloDot/FloDot.exe', 'LICENSE', 'unins000.exe'):
+            self.assertTrue((target / rel).is_file(), rel)
+        self.assertFalse((self.root / 'EasyClassLauncher').exists())
+        self.assertTrue(foreign.is_dir())
+
 
 class RunLayoutFlowTest(unittest.TestCase):
     def setUp(self):
@@ -204,6 +232,23 @@ class RunLayoutFlowTest(unittest.TestCase):
         self.assertTrue((self.root / 'EasyClassDesktop' / 'EasyClassLauncher'
                          / 'EasyClassLauncher.exe').is_file())
         self.assertTrue((self.root / 'Other' / 'sub').is_dir())
+
+    def test_silent_mode_repairs_without_asking(self):
+        with mock.patch.object(layout, 'update_shortcuts', return_value=([], [])), \
+             mock.patch.object(layout, 'update_registry', return_value=([], [])), \
+             mock.patch('updater.workflow.kill_processes', return_value=None):
+            code = layout.run_layout(self.root, interactive=False)
+        self.assertEqual(code, EXIT_LAYOUT_REPAIRED)
+        self.assertTrue((self.root / 'EasyClassDesktop' / 'EasyClassLauncher'
+                         / 'EasyClassLauncher.exe').is_file())
+
+    def test_repair_error_returns_error_code(self):
+        with mock.patch.object(layout, '_copy_owned', side_effect=RuntimeError('boom')), \
+             mock.patch('updater.workflow.kill_processes', return_value=None):
+            code = layout.run_layout(self.root, interactive=True,
+                                     ask=lambda r, t, why: 'yes')
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertTrue((self.root / 'EasyClassLauncher').is_dir())
 
 
 class RegistryRewriteTest(unittest.TestCase):

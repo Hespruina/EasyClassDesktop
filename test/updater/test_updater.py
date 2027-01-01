@@ -8,10 +8,12 @@
 localdata_core，无第三方依赖。）
 """
 import json
+import os
 import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -106,6 +108,15 @@ class ChainTest(unittest.TestCase):
         self.assertGreater(migrations._version_key('0.0.10'),
                            migrations._version_key('0.0.7'))
 
+    def test_overshoot_blueprint_raises(self):
+        # 蓝图 to 越过目标版本（目标 0.0.7 却登记 0.0.0 -> 0.0.9）：必须报错，
+        # 既不能把越级步骤放进链，也不能静默截断
+        registry = {
+            '0.0.0': migrations.MigrationStep(to='0.0.9', steps=[lambda ctx: None]),
+        }
+        with self.assertRaises(LookupError):
+            migrations.chain_steps('0.0.0', '0.0.7', registry)
+
     def test_real_chain_base_to_current(self):
         from easyclass_sdk import __version__ as current_version
         chain = migrations.chain_steps(BASE_VERSION, current_version)
@@ -137,9 +148,31 @@ class DetectTest(unittest.TestCase):
     def test_missing_meta_not_corrupt(self):
         self.assertEqual(workflow.detect(self.root), [])
 
+    def test_wrong_shape_meta_is_corrupt(self):
+        # 合法 JSON 但形状不对：detect 必须与 read_meta 的判定一致
+        (self.root / 'meta.json').write_text('[]', encoding='utf-8')
+        self.assertEqual(len(workflow.detect(self.root)), 1)
+        (self.root / 'meta.json').write_text('{"schema_version": 5}', encoding='utf-8')
+        self.assertEqual(len(workflow.detect(self.root)), 1)
+
     def test_corrupt_runtime_json_not_data_corruption(self):
         (self.root / 'runtime' / 'easycore.json').write_text('{bad', encoding='utf-8')
         self.assertEqual(workflow.detect(self.root), [])
+
+    def test_check_does_not_modify_database(self):
+        # 只读检测不得改写库文件与 WAL 内容（SQLite 可能补建 -shm 锁索引，不算数据）
+        data_dir = self.root / 'data'
+
+        def snapshot():
+            return {p.name: p.read_bytes() for p in data_dir.glob('easyclass_local.db*')
+                    if p.is_file() and not p.name.endswith('-shm')}
+
+        before = snapshot()
+        self.assertEqual(workflow.check(self.root), EXIT_OK)
+        after = snapshot()
+        # 检测前已存在的库/WAL 内容必须逐字节不变（SQLite 可能新建空的 -wal/-shm 伴随文件）
+        for name, data in before.items():
+            self.assertEqual(after.get(name), data, name)
 
 
 class RepairTest(unittest.TestCase):
@@ -161,17 +194,29 @@ class RepairTest(unittest.TestCase):
         self.assertGreaterEqual(len(backups), 1, '损坏文件必须留档')
 
     def test_repair_salvages_readable_tables(self):
-        # 多塞几行再损坏：抢救至少不应抛异常，且新库可正常读写
+        # 损坏文件尾部页（大表所在页），可读的 lists 表必须被真正救回
         store = make_store(self.db)
-        for i in range(5):
+        for i in range(30):
             store.write(lambda conn, i=i: conn.execute(
                 "INSERT INTO lists (name, created_at, updated_at) VALUES ('名单%d', 't', 't')" % i))
-        corrupt_db(self.db)
+        store.write(lambda conn: conn.execute(
+            "INSERT INTO textcounter_records "
+            "(char_count, sensitivity, threshold, width, height, thumb, created_at, updated_at) "
+            "VALUES (1, 'x', 0.5, 1, 1, ?, 't', 't')", (bytes(200000),)))
+        expected = store.read(lambda conn: conn.execute('SELECT COUNT(*) c FROM lists').fetchone())['c']
+        raw = bytearray(self.db.read_bytes())
+        page = 4096
+        last = (len(raw) // page - 1) * page
+        for i in range(last, min(len(raw), last + 2048)):
+            raw[i] = 0xAB
+        self.db.write_bytes(bytes(raw))
+        self.assertIsNotNone(dbhealth.check_db(self.db))
         ok = dbhealth.repair_db(self.db, self._rebuild)
         self.assertTrue(ok)
+        self.assertIsNone(dbhealth.check_db(self.db))
         store = make_store(self.db)
         count = store.read(lambda conn: conn.execute('SELECT COUNT(*) c FROM lists').fetchone())
-        self.assertGreaterEqual(count['c'], 0)
+        self.assertEqual(count['c'], expected)
 
     def test_reset_rebuilds_empty_store(self):
         corrupt_db(self.db)
@@ -254,6 +299,75 @@ class WorkflowTest(unittest.TestCase):
                 workflow._swap(self.data_root, staging)
         self.assertTrue((self.data_root / 'data' / 'easyclass_local.db').exists())
         self.assertTrue(staging.is_dir())  # 唯一副本未被清理
+
+    def test_repair_action_succeeds(self):
+        corrupt_db(self.data_root / 'data' / 'easyclass_local.db')
+        with mock.patch.object(workflow, 'kill_processes', return_value=None):
+            code = self._run('repair')
+        self.assertEqual(code, EXIT_OK, code)
+        self.assertEqual(meta_mod.read_version(self.data_root), '0.0.7')
+        self.assertTrue(list((self.data_root / 'data').glob('*.broken-*')))
+
+    def test_repair_failure_preserves_broken_backups(self):
+        # 修复后仍有损坏（20）：损坏备份必须被搬到独立目录，不能随副本一起被清掉
+        corrupt_db(self.data_root / 'data' / 'easyclass_local.db')
+        real_reset = workflow.dbhealth.reset_db
+
+        def failing_reset(path, rebuild):
+            real_reset(path, rebuild)
+            return False
+
+        with mock.patch.object(workflow, 'kill_processes', return_value=None), \
+             mock.patch.object(workflow.dbhealth, 'repair_db', return_value=False), \
+             mock.patch.object(workflow.dbhealth, 'reset_db', side_effect=failing_reset):
+            code = self._run('repair')
+        self.assertEqual(code, EXIT_REPAIR_FAILED)
+        self.assertTrue((self.data_root / 'data' / 'easyclass_local.db').exists())  # 原目录未动
+        preserved = Path(str(self.data_root) + workflow.STAGING_PRESERVE_SUFFIX)
+        self.assertTrue(list(preserved.rglob('*.broken-*')), '修复失败时损坏备份必须被保留')
+
+    def test_downgrade_keeps_schema_cursor(self):
+        # meta 记录的是更新的 schema（0.0.10），目标更旧（0.0.8）：游标不能被降回去
+        meta_mod.write_meta(self.data_root, '0.0.10', '0.0.10')
+        with mock.patch.object(workflow, 'kill_processes', return_value=None):
+            code = workflow.run(self.data_root, '0.0.8', corrupt_action='')
+        self.assertEqual(code, EXIT_OK, code)
+        self.assertEqual(meta_mod.read_version(self.data_root), '0.0.10')
+        self.assertEqual(meta_mod.read_meta(self.data_root)['app_version'], '0.0.8')
+
+    def test_missing_root_recovers_stranded_prev(self):
+        # 上次替换失败后原目录缺失、原始数据还在 _updating_prev：run 必须恢复后继续
+        data_root = self.root / 'Stranded'
+        prev = Path(str(data_root) + workflow.STAGING_PREV_SUFFIX)
+        healthy_data_root(prev)
+        self.assertFalse(data_root.exists())
+        with mock.patch.object(workflow, 'kill_processes', return_value=None):
+            code = workflow.run(data_root, '0.0.7')
+        self.assertEqual(code, EXIT_OK, code)
+        self.assertFalse(prev.exists())
+        store = make_store(data_root / 'data' / 'easyclass_local.db')
+        count = store.read(lambda conn: conn.execute('SELECT COUNT(*) c FROM lists').fetchone())
+        self.assertEqual(count['c'], 1)
+        self.assertEqual(meta_mod.read_version(data_root), '0.0.7')
+
+    def test_migration_failure_keeps_original(self):
+        with mock.patch.object(workflow, 'kill_processes', return_value=None), \
+             mock.patch.object(workflow, 'run_chain', side_effect=RuntimeError('boom')):
+            code = self._run()
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertTrue((self.data_root / 'data' / 'easyclass_local.db').exists())
+        self.assertFalse(meta_mod.meta_path(self.data_root).exists())
+        self.assertFalse(Path(str(self.data_root) + workflow.STAGING_SUFFIX).exists())
+
+    def test_tidy_removes_expired_logs(self):
+        old = self.data_root / 'logs' / 'ancient.log'
+        old.write_text('x', encoding='utf-8')
+        past = time.time() - 40 * 86400
+        os.utime(old, (past, past))
+        with mock.patch.object(workflow, 'kill_processes', return_value=None):
+            self.assertEqual(self._run(), EXIT_OK)
+        self.assertFalse(old.exists())
+        self.assertTrue((self.data_root / 'logs' / 'old.log').exists())
 
 
 class CliTest(unittest.TestCase):

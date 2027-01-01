@@ -20,10 +20,11 @@ Python 标准库 sqlite3 没有 .recover。能做的最优方案：逐表 SELECT
 任何数据，结果与"重置该库"汇合 —— 属预期行为。
 """
 import json
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 
 def _ts() -> str:
@@ -44,13 +45,30 @@ def iter_db_files(data_root: Path) -> List[Path]:
     return results
 
 
+def _connect_readonly(path: Path) -> sqlite3.Connection:
+    """以只读 URI 打开数据库：不写库内容、不做检查点。
+
+    注意 SQLite 只读打开 WAL 库时仍可能创建/使用 ``-shm`` 共享内存锁索引
+    （不是数据），因此 ``check`` 保证的是“数据库内容不被改写”。
+    """
+    uri = Path(path).resolve().as_uri() + '?mode=ro'
+    return sqlite3.connect(uri, uri=True, timeout=10.0)
+
+
 def check_db(path: Path) -> Optional[str]:
-    """库是否健康。健康返回 None；损坏返回原因描述；不存在视为健康。"""
+    """库是否健康。健康返回 None；损坏返回原因描述；不存在视为健康。
+
+    优先使用只读 URI 打开，保证检测不改动原文件；只读打开不可行时（例如
+    WAL 库缺少 -shm 且无法创建）退回普通连接 —— 打不开不能当作损坏。
+    """
     path = Path(path)
     if not path.exists():
         return None
     try:
-        conn = sqlite3.connect(str(path), timeout=10.0)
+        try:
+            conn = _connect_readonly(path)
+        except sqlite3.DatabaseError:
+            conn = sqlite3.connect(str(path), timeout=10.0)
         try:
             row = conn.execute('PRAGMA integrity_check').fetchone()
             result = row[0] if row else 'empty'
@@ -111,71 +129,92 @@ def backup_corrupted(path: Path) -> Optional[Path]:
     return backup
 
 
-def _salvage(path: Path) -> Tuple[Dict[str, List[tuple]], Dict[str, str]]:
-    """尽力从损坏库读出每张表的数据与建表 SQL。master 不可读 → 双空。"""
-    salvaged: Dict[str, List[tuple]] = {}
-    creates: Dict[str, str] = {}
+def _unlink_quiet(path: Path) -> None:
     try:
-        conn = sqlite3.connect(str(path), timeout=10.0)
-        try:
-            master = conn.execute(
-                "SELECT type, name, sql FROM sqlite_master "
-                "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").fetchall()
-            for kind, name, sql in master:
-                if kind == 'table' and sql:
-                    creates[name] = sql
-            for name in creates:
-                try:
-                    salvaged[name] = conn.execute(
-                        'SELECT * FROM "%s"' % name.replace('"', '""')).fetchall()
-                except sqlite3.DatabaseError:
-                    continue  # 损坏页所在表：跳过，其余表继续抢救
-        finally:
-            conn.close()
-    except sqlite3.DatabaseError:
+        Path(path).unlink()
+    except OSError:
         pass
-    return salvaged, creates
 
 
 def repair_db(path: Path, rebuild_empty: Callable[[Path], None]) -> bool:
-    """逐表抢救式修复。新库 integrity ok 返回 True；否则 False（调用方走重置）。"""
+    """逐表抢救式修复（流式搬运，不把整库读入内存）。
+
+    新库先写在旁边的 ``<库名>.repairing``（当前版本标准空库打底，含最新
+    SCHEMA），随后逐表从损坏库分批读取、写入新库；**全部成功后才**备份并
+    替换原文件。新库 integrity ok 返回 True；否则删除临时库、原文件保持
+    不动并返回 False（调用方走重置）。
+    """
     path = Path(path)
-    salvaged, creates = _salvage(path)
+    tmp = path.with_name(path.name + '.repairing')
+    _unlink_quiet(tmp)
+    for suffix in ('-wal', '-shm'):
+        _unlink_quiet(Path(str(tmp) + suffix))
+    rebuild_empty(tmp)  # 当前版本的标准空库打底（含最新 SCHEMA）
 
-    backup_corrupted(path)
+    ok = False
+    old = None
+    new = None
     try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-    rebuild_empty(path)  # 当前版本的标准空库打底（含最新 SCHEMA）
-
-    conn = sqlite3.connect(str(path), timeout=10.0)
-    try:
-        existing = {row[0] for row in conn.execute(
+        old = sqlite3.connect(str(path), timeout=10.0)
+        new = sqlite3.connect(str(tmp), timeout=10.0)
+        try:
+            master = old.execute(
+                "SELECT type, name, sql FROM sqlite_master "
+                "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").fetchall()
+        except sqlite3.DatabaseError:
+            master = []  # sqlite_master 本身不可读：抢救不到任何表
+        creates = {name: sql for kind, name, sql in master if kind == 'table' and sql}
+        existing = {row[0] for row in new.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
-        for name, rows in salvaged.items():
-            if not rows or name.startswith('sqlite_'):
-                continue
+        for name, create_sql in creates.items():
             quoted = name.replace('"', '""')
             try:
                 if name not in existing:
-                    create_sql = creates.get(name)
-                    if not create_sql:
-                        continue
-                    conn.execute(create_sql)
-                cols = [d[0] for d in conn.execute(
+                    new.execute(create_sql)
+                    existing.add(name)
+                cursor = old.execute('SELECT * FROM "%s"' % quoted)
+                cols = [d[0] for d in new.execute(
                     'SELECT * FROM "%s" LIMIT 0' % quoted).description]
                 width = len(cols)
-                conn.executemany(
-                    'INSERT INTO "%s" VALUES (%s)' % (quoted, ','.join('?' * width)),
-                    [tuple(r)[:width] for r in rows])
+                insert_sql = 'INSERT INTO "%s" VALUES (%s)' % (
+                    quoted, ','.join('?' * width))
+                while True:
+                    rows = cursor.fetchmany(500)
+                    if not rows:
+                        break
+                    new.executemany(insert_sql, [tuple(r)[:width] for r in rows])
             except sqlite3.DatabaseError:
                 continue  # 单表失败不影响其它表的抢救结果
-        conn.commit()
-        row = conn.execute('PRAGMA integrity_check').fetchone()
-        return bool(row) and row[0] == 'ok'
+        new.commit()
+        try:
+            new.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except sqlite3.DatabaseError:
+            pass
+        row = new.execute('PRAGMA integrity_check').fetchone()
+        ok = bool(row) and row[0] == 'ok'
+    except sqlite3.DatabaseError:
+        ok = False
     finally:
-        conn.close()
+        for conn in (new, old):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    for suffix in ('-wal', '-shm'):
+        _unlink_quiet(Path(str(tmp) + suffix))
+    if not ok:
+        _unlink_quiet(tmp)
+        return False
+    # 新库健康：损坏原文件留档后替换（此前原文件全程未被改动）
+    backup_corrupted(path)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        _unlink_quiet(tmp)
+        return False
+    return True
 
 
 def reset_db(path: Path, rebuild_empty: Callable[[Path], None]) -> bool:

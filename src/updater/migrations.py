@@ -117,6 +117,12 @@ def chain_steps(from_version: str, target_version: str,
                             cursor, target_version)
                 return chain
             raise LookupError('迁移蓝图缺少 %s -> ? 的条目，请补登记 MIGRATIONS' % cursor)
+        if _version_key(step.to) > _version_key(target_version):
+            # 蓝图越过目标版本（如目标 0.0.8 却登记了 0.0.7 -> 0.0.9）：
+            # 不能把越级步骤放进链里，也不能静默截断 —— 属于蓝图登记错误，必须报错。
+            raise LookupError(
+                '迁移蓝图越级：%s -> %s 超过目标版本 %s，请检查 MIGRATIONS'
+                % (cursor, step.to, target_version))
         chain.append((cursor, step))
         cursor = step.to
     return chain

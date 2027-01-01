@@ -166,8 +166,15 @@ const
   UpdaterExitLayoutUnsafe = 42;
 
 function DataRootDir(): String;
+var
+  EnvDir: String;
 begin
-  Result := ExpandConstant('{localappdata}\EasyClassDesktop');
+  // 与应用侧 paths.data_root() 一致：EASYCLASS_DATA_DIR 优先，其次默认位置
+  EnvDir := Trim(GetEnv('EASYCLASS_DATA_DIR'));
+  if EnvDir <> '' then
+    Result := EnvDir
+  else
+    Result := ExpandConstant('{localappdata}\EasyClassDesktop');
 end;
 
 function UpdaterExePath(): String;
@@ -292,8 +299,12 @@ begin
   end;
 
   DataRoot := DataRootDir();
-  if not DirExists(DataRoot) then
-    Exit;  // 首次安装：无历史数据，不需要迁移
+  // 首次安装（无数据根且无上次替换遗留的副本/备份）不需要数据迁移；
+  // 原目录缺失但有残留副本时仍要调用 run，由 updater 先恢复再继续。
+  if (not DirExists(DataRoot))
+     and (not DirExists(DataRoot + '_updating'))
+     and (not DirExists(DataRoot + '_updating_prev')) then
+    Exit;
 
   // 第一阶段：只读检测（0 健康 / 10 损坏 / 30 自身异常）
   if not RunUpdater('check --data-root "' + DataRoot + '"', ExitCode) then

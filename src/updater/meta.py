@@ -57,6 +57,43 @@ def read_version(data_root: Path) -> Optional[str]:
     return meta['schema_version'] if meta else None
 
 
+def check_meta(data_root: Path) -> Optional[str]:
+    """meta.json 健康检查：缺失或形状正确返回 None；存在但不可解析/形状不对返回原因。
+
+    ``read_meta`` 只能给出"是不是可用"，这里把"不可用"拆成可读的原因，供
+    workflow.detect 判定损坏并触发备份/处置。
+    """
+    path = meta_path(data_root)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return 'parse failed'
+    if not isinstance(raw, dict):
+        return '格式错误：顶层不是对象'
+    version = raw.get('schema_version')
+    if not isinstance(version, str) or not version.strip():
+        return '格式错误：schema_version 缺失或不是字符串'
+    return None
+
+
+def backup_broken_meta(data_root: Path) -> Optional[Path]:
+    """把损坏的 meta.json 改名留档（``meta.json.broken-<时间戳>``）；缺失返回 None。
+
+    与损坏 SQLite 库的留档约定保持一致：覆盖前先保留原文件，事后可人工恢复。
+    """
+    path = meta_path(data_root)
+    if not path.exists():
+        return None
+    backup = path.with_name(path.name + '.broken-' + time.strftime('%Y%m%d-%H%M%S'))
+    try:
+        path.replace(backup)
+    except OSError:
+        return None
+    return backup
+
+
 def write_meta(data_root: Path, schema_version: str, app_version: str,
                migration_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """写 meta.json（原子替换）。已有内容尽量保留（迁移历史追加）。"""

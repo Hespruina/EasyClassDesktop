@@ -7,8 +7,16 @@
 3. 在副本上识别版本标识（meta.json；缺失/损坏 = 基础版本）；
 4. 检测损坏：损坏时按调用方给定的策略处置（repair / reset，均在副本上）；
 5. 目录整理（幂等安全清理）+ 按迁移蓝图链式转换；
-6. 成功：删除原目录、副本改名回原目录名（原子替换），写 meta；
+6. 成功：写 meta 后原子替换 —— 原目录改名备份 → 副本改名回原目录名 → 删除备份
+   （见 :func:`_swap`；原目录在替换前全程不动）；
    失败：删除副本，原目录原样保留，按失败类别给退出码。
+
+## 失败时的现场保留
+
+- 返回 20（修复后仍有损坏）或自身异常时，副本里的 `.broken-*` 损坏备份会先复制到
+  `<数据根>_updating_failed` 再清理副本，避免安装器循环重试时把唯一留档一起删掉；
+- 原目录缺失但存在上次替换遗留的 `_updating_prev` / `_updating` 时，下一次 `run`
+  会先把其中一个改回数据根再继续（见 :func:`recover_stranded_root`）。
 
 ## 为什么副本上处置损坏
 
@@ -26,7 +34,7 @@ from typing import Callable, List, Optional
 
 from . import EXIT_CORRUPT, EXIT_ERROR, EXIT_OK, EXIT_REPAIR_FAILED, BASE_VERSION
 from . import dbhealth, meta as meta_mod
-from .migrations import StepContext, run_chain
+from .migrations import StepContext, run_chain, _version_key
 
 log = logging.getLogger('updater.workflow')
 
@@ -41,6 +49,8 @@ PROCESS_NAMES = (
 STAGING_SUFFIX = '_updating'
 #: 原子替换期间原目录的临时备份名（替换成功并删除旧数据后消失）
 STAGING_PREV_SUFFIX = '_updating_prev'
+#: 修复失败/异常时损坏文件备份的独立保留目录（不随副本一起被清理）
+STAGING_PRESERVE_SUFFIX = '_updating_failed'
 #: 目录整理：保留最近 N 天日志
 LOG_RETENTION_DAYS = 30
 
@@ -123,7 +133,7 @@ def detect(data_root: Path) -> List[str]:
     for path, reason in dbhealth.reason_iter(data_root):
         reasons.append('%s: %s' % (path, reason))
     meta_file = meta_mod.meta_path(data_root)
-    reason = dbhealth.check_json(meta_file)
+    reason = meta_mod.check_meta(data_root)
     if reason:
         reasons.append('%s: %s' % (meta_file, reason))
     return reasons
@@ -147,9 +157,54 @@ def _fix_corruptions(staging: Path, action: str) -> bool:
             ok = False
     if action in ('repair', 'reset'):
         meta_file = meta_mod.meta_path(staging)
-        if dbhealth.check_json(meta_file):
+        if meta_mod.check_meta(staging):
+            meta_mod.backup_broken_meta(staging)  # 损坏的 meta 同样留档后重建
             meta_mod.write_meta(staging, BASE_VERSION, BASE_VERSION)
     return ok
+
+
+def _preserve_broken_backups(staging: Path, data_root: Path) -> Optional[Path]:
+    """把副本里的 ``.broken-*`` 损坏备份复制到独立保留目录，返回该目录；没有则 None。
+
+    修复失败时副本本身会被安装器的下一次重试清掉，备份必须先搬出来。
+    """
+    staging = Path(staging)
+    preserve = Path(str(data_root) + STAGING_PRESERVE_SUFFIX)
+    try:
+        if not staging.is_dir():
+            return None
+        files = [p for p in staging.rglob('*') if p.is_file() and '.broken-' in p.name]
+        if not files:
+            return None
+        if preserve.exists():
+            shutil.rmtree(preserve, ignore_errors=True)
+        for src in files:
+            dest = preserve / src.relative_to(staging)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+        return preserve
+    except OSError:
+        log.exception('保留损坏文件备份失败')
+        return None
+
+
+def recover_stranded_root(data_root: Path) -> Optional[Path]:
+    """原目录缺失时，把上次替换遗留的副本/备份改回数据根，返回被改名的目录。
+
+    优先 ``_updating_prev``（替换前的原始数据，最完整），其次 ``_updating``
+    （已完成迁移的副本）。没有可用残留返回 None（调用方按首次安装处理）。
+    """
+    data_root = Path(data_root)
+    for candidate in (Path(str(data_root) + STAGING_PREV_SUFFIX),
+                      Path(str(data_root) + STAGING_SUFFIX)):
+        try:
+            if not candidate.is_dir():
+                continue
+            candidate.rename(data_root)
+            return candidate
+        except OSError:
+            log.exception('恢复残留目录失败：%s', candidate)
+    return None
 
 
 def check(data_root: Path) -> int:
@@ -172,9 +227,13 @@ def run(data_root: Path, target_version: str, corrupt_action: str = '') -> int:
         kill_processes()
 
         if not data_root.exists():
-            # 首次安装（无历史数据）：只补 meta，不做迁移
-            meta_mod.write_meta(data_root, target_version, target_version)
-            return EXIT_OK
+            # 上次原子替换失败后原目录可能缺失，而完整数据仍在副本/备份里：先恢复再走正常流程
+            recovered = recover_stranded_root(data_root)
+            if recovered is None:
+                # 首次安装（无历史数据）：只补 meta，不做迁移
+                meta_mod.write_meta(data_root, target_version, target_version)
+                return EXIT_OK
+            log.warning('已恢复上次替换失败遗留的目录：%s -> %s', recovered, data_root)
 
         # ---- 副本准备：原目录全程不动 ----
         if staging.exists():
@@ -204,7 +263,10 @@ def run(data_root: Path, target_version: str, corrupt_action: str = '') -> int:
             if not corrupt_action:
                 return EXIT_CORRUPT  # 副本保留现场，等调用方决策
             if not _fix_corruptions(staging, corrupt_action):
-                log.error('损坏处置后仍有损坏（action=%s），副本保留供排查', corrupt_action)
+                preserved = _preserve_broken_backups(staging, data_root)
+                log.error('损坏处置后仍有损坏（action=%s）；副本保留供排查，损坏备份%s',
+                          corrupt_action,
+                          '已保留到 %s' % preserved if preserved else '未能保留')
                 return EXIT_REPAIR_FAILED
 
         # ---- 目录整理（副本上，幂等） ----
@@ -218,14 +280,21 @@ def run(data_root: Path, target_version: str, corrupt_action: str = '') -> int:
         run_chain(ctx)
 
         # ---- 写回 meta（目标版本）----
-        meta_mod.write_meta(staging, target_version, target_version, {
+        # 降级安装（数据 schema 比目标版本新）时保留较新的 schema 游标，
+        # 否则下次升级会把已迁移过的数据再迁移一遍；app_version 如实记为当前目标。
+        schema_version = target_version
+        if _version_key(from_version) > _version_key(target_version):
+            schema_version = from_version
+            log.warning('降级安装：保留数据 schema 游标 %s（目标应用版本 %s）',
+                        schema_version, target_version)
+        meta_mod.write_meta(staging, schema_version, target_version, {
             'action': 'install-migrate',
             'from': from_version,
             'to': target_version,
             'corrupt_action': corrupt_action or 'none',
         })
 
-        # ---- 原子替换：删原目录 → 副本改名 ----
+        # ---- 原子替换：原目录改名备份 → 副本改名原目录 → 删备份 ----
         _swap(data_root, staging)
         log.info('数据迁移与替换完成：%s（corrupt_action=%s）', data_root, corrupt_action or 'none')
         return EXIT_OK
@@ -233,6 +302,7 @@ def run(data_root: Path, target_version: str, corrupt_action: str = '') -> int:
         log.exception('run 执行异常（可安全重试）')
         staging_path = Path(str(data_root) + STAGING_SUFFIX)
         if data_root.exists():
+            _preserve_broken_backups(staging_path, data_root)
             _cleanup_staging(staging_path)
         else:
             # 原目录当前不可用：副本可能是唯一数据，绝不能删除
