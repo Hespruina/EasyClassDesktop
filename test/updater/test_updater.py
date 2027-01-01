@@ -105,9 +105,12 @@ class ChainTest(unittest.TestCase):
                            migrations._version_key('0.0.7'))
 
     def test_real_chain_base_to_current(self):
-        chain = migrations.chain_steps(BASE_VERSION, '0.0.7')
+        from easyclass_sdk import __version__ as current_version
+        chain = migrations.chain_steps(BASE_VERSION, current_version)
         self.assertEqual([(frm, step.to) for frm, step in chain],
-                         [('0.0.0', '0.0.7')])
+                         [('0.0.0', '0.0.7'), ('0.0.7', '0.0.8')])
+        # 已装 0.0.7 用户升级到当前版本链路可达
+        self.assertEqual([(frm, step.to) for frm, step in chain][-1][1], current_version)
 
 
 class DetectTest(unittest.TestCase):
@@ -248,7 +251,8 @@ class CliTest(unittest.TestCase):
         p = subprocess.run(base + ['run', '--data-root', str(root)],
                            capture_output=True, env=env, timeout=120)
         self.assertEqual(p.returncode, EXIT_OK, p.stderr.decode('utf-8', 'replace'))
-        self.assertEqual(meta_mod.read_version(root), '0.0.7')
+        from easyclass_sdk import __version__ as current_version
+        self.assertEqual(meta_mod.read_version(root), current_version)
 
 
 if __name__ == '__main__':
