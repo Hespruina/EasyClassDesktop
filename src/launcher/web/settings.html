@@ -44,6 +44,7 @@ button{font-family:inherit;cursor:pointer}
 .setting-desc{font-size:12.5px;color:var(--text-muted);margin-top:6px;line-height:1.65}
 .setting-hint{display:none;font-size:12px;color:var(--warning);margin-top:8px}
 .setting-hint.show{display:block}
+.setting-divider{height:1px;background:var(--border);margin:18px 0}
 
 /* 滑块开关：与 randamer 同款结构（.slider + input:checked） */
 .switch{position:relative;display:inline-block;width:60px;height:34px;flex-shrink:0}
@@ -91,6 +92,17 @@ button{font-family:inherit;cursor:pointer}
         <span class="slider round"></span>
       </label>
     </div>
+    <div class="setting-divider"></div>
+    <div class="setting-item">
+      <div class="setting-info">
+        <div class="setting-label">自动更新组件</div>
+        <div class="setting-desc">启动后自动检查云端组件目录，发现新版本时在后台自动更新。更新前会结束正在运行的对应组件，更新完成后重新打开即可使用新版本；内置组件随客户端一起更新。</div>
+      </div>
+      <label class="switch" id="autoUpdateWrap" title="自动更新组件">
+        <input type="checkbox" id="autoUpdateSwitch" aria-label="自动更新组件" disabled>
+        <span class="slider round"></span>
+      </label>
+    </div>
   </section>
 </main>
 
@@ -101,6 +113,7 @@ button{font-family:inherit;cursor:pointer}
   const $ = (id) => document.getElementById(id);
   let supported = false;
   let busy = false;
+  let autoBusy = false;
 
   function toast(text, kind){
     const el = document.createElement('div');
@@ -124,6 +137,21 @@ button{font-family:inherit;cursor:pointer}
     sw.disabled = disabled;
     $('switchWrap').classList.toggle('disabled', disabled);
     $('unsupportedHint').classList.toggle('show', !supported);
+  }
+
+  function renderAuto(state){
+    const sw = $('autoUpdateSwitch');
+    sw.checked = !!(state && state.enabled);
+    sw.disabled = autoBusy;
+    $('autoUpdateWrap').classList.toggle('disabled', autoBusy);
+  }
+
+  async function loadAutoUpdate(){
+    try {
+      const r = await api('/api/launcher/settings/auto_update');
+      if(r.ok && r.data) renderAuto(r.data);
+      else toast((r.data && r.data.error) || '读取设置失败', 'err');
+    } catch(e) { toast('读取设置失败', 'err'); }
   }
 
   async function load(){
@@ -161,8 +189,36 @@ button{font-family:inherit;cursor:pointer}
     }
   }
 
+  async function onToggleAutoUpdate(){
+    const sw = $('autoUpdateSwitch');
+    const want = sw.checked;
+    if(autoBusy){ sw.checked = !want; return; }
+    autoBusy = true;
+    renderAuto({enabled: want});
+    try {
+      const r = await api('/api/launcher/settings/auto_update', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({enabled: want})
+      });
+      autoBusy = false;
+      if(r.ok && r.data && r.data.ok){
+        renderAuto(r.data);
+        toast(want ? '已开启自动更新组件' : '已关闭自动更新组件', 'ok');
+      } else {
+        renderAuto({enabled: !want});
+        toast((r.data && r.data.error) || '保存失败', 'err');
+      }
+    } catch(e) {
+      autoBusy = false;
+      renderAuto({enabled: !want});
+      toast('保存失败', 'err');
+    }
+  }
+
   $('autostartSwitch').addEventListener('change', onToggle);
+  $('autoUpdateSwitch').addEventListener('change', onToggleAutoUpdate);
   load();
+  loadAutoUpdate();
 })();
 </script>
 </body>

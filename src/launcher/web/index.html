@@ -59,6 +59,7 @@ a{color:var(--accent);text-decoration:none}
 .app-name-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .app-name{font-size:16px;font-weight:600;line-height:1.35}
 .version-pill{font-size:11px;font-family:var(--font-mono);color:var(--text-muted);background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-sm);padding:1px 7px}
+.version-pill.update-pill{color:var(--accent);background:var(--accent-tint);border-color:var(--accent-line)}
 .app-desc{font-size:12.5px;color:var(--text-muted);margin-top:4px;line-height:1.65;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .app-meta{font-size:11.5px;color:var(--text-faint);margin-top:5px;font-family:var(--font-mono)}
 .card-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:auto}
@@ -193,6 +194,17 @@ a{color:var(--accent);text-decoration:none}
     return task;
   }
 
+  function updateFor(packageId){
+    const list = (state && state.updates) || [];
+    return list.find(u => String(u.id).toLowerCase() === String(packageId).toLowerCase()) || null;
+  }
+
+  function taskModeLabel(mode, running){
+    if(mode === 'uninstall') return running ? '卸载中' : '卸载';
+    if(mode === 'update') return running ? '更新中' : '更新';
+    return running ? '安装中' : '安装';
+  }
+
   function cardHtml(app){
     const id = app.id;
     const t = taskFor(id);
@@ -204,16 +216,18 @@ a{color:var(--accent);text-decoration:none}
     }
     const letter = esc((app.name || id).slice(0,1));
     const version = app.version ? `<span class="version-pill">v${esc(app.version)}</span>` : '';
+    const upd = isRunning ? null : updateFor(id);
     const builtinPill = app.builtin ? '<span class="version-pill">内置</span>' : '';
+    const updatePill = upd ? `<span class="version-pill update-pill">可更新 v${esc(upd.version)}</span>` : '';
     const metaParts = [];
     if(app.publisher) metaParts.push(esc(app.publisher));
     const meta = metaParts.join(' · ');
 
     let progressHtml = '';
-    if(isUninstalling){
+    if(isRunning){
       progressHtml = `<div class="progress-box">
           <div class="progress-line">
-            <span class="progress-msg">${esc(t.message || '正在卸载…')}</span>
+            <span class="progress-msg">${esc(t.message || (isUninstalling ? '正在卸载…' : (t.mode === 'update' ? '正在更新…' : '正在安装…')))}</span>
             <span class="progress-pct">${t.percent != null ? t.percent : 0}%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, Math.min(100, t.percent || 0))}%"></div></div>
@@ -221,19 +235,27 @@ a{color:var(--accent);text-decoration:none}
     }
 
     let actions = '';
-    if(isUninstalling){
+    if(isRunning){
       const ck = 'cancel:' + id;
       const cl = busyButtons.has(ck) ? ' loading' : '';
       actions = `<button class="btn btn-danger btn-sm${cl}" data-act="cancel" data-id="${esc(id)}" ${cl?'disabled':''}><span class="spinner"></span><span class="btn-label">中止</span></button>
-        <button class="btn btn-primary btn-sm loading" disabled><span class="spinner"></span><span class="btn-label">卸载中</span></button>`;
+        <button class="btn btn-primary btn-sm loading" disabled><span class="spinner"></span><span class="btn-label">${taskModeLabel(t.mode, true)}</span></button>`;
     } else {
       const launchKey = 'launch:' + id;
       const uninstallKey = 'uninstall:' + id;
+      const updateKey = 'update:' + id;
       const ll = busyButtons.has(launchKey) ? ' loading' : '';
       const ul = busyButtons.has(uninstallKey) ? ' loading' : '';
+      const upl = busyButtons.has(updateKey) ? ' loading' : '';
       const uninstallBtn = app.builtin ? '' : `<button class="btn btn-ghost btn-sm${ul}" data-act="uninstall" data-id="${esc(id)}" ${ul?'disabled':''}><span class="spinner"></span><span class="btn-label">卸载</span></button>`;
-      actions = `${uninstallBtn}
+      if(upd){
+        actions = `${uninstallBtn}
+        <button class="btn btn-ghost btn-sm${ll}" data-act="launch" data-id="${esc(id)}" ${ll?'disabled':''}><span class="spinner"></span><span class="btn-label">启动</span></button>
+        <button class="btn btn-primary btn-sm${upl}" data-act="update" data-id="${esc(id)}" ${upl?'disabled':''}><span class="spinner"></span><span class="btn-label">更新</span></button>`;
+      } else {
+        actions = `${uninstallBtn}
         <button class="btn btn-primary btn-sm${ll}" data-act="launch" data-id="${esc(id)}" ${ll?'disabled':''}><span class="spinner"></span><span class="btn-label">启动</span></button>`;
+      }
     }
 
     let footLeft;
@@ -241,6 +263,8 @@ a{color:var(--accent);text-decoration:none}
       footLeft = '<span style="color:var(--danger)">' + esc(t.error || '操作失败') + '</span>';
     } else if(t && t.status === 'cancelled'){
       footLeft = '<span style="color:var(--text-muted)">' + esc(t.message || '已中止并清理') + '</span>';
+    } else if(upd){
+      footLeft = `<span style="color:var(--accent)">有新版本 v${esc(upd.version)} · 当前 v${esc(upd.installed_version || app.version || '')}</span>`;
     } else if(app.builtin){
       footLeft = '<span style="color:var(--text-muted)">内置应用 · 随客户端自带</span>';
     } else {
@@ -251,7 +275,7 @@ a{color:var(--accent);text-decoration:none}
       <div class="card-top">
         <div class="app-icon">${icon || letter}</div>
         <div style="min-width:0;flex:1">
-          <div class="app-name-line"><span class="app-name">${esc(app.name || id)}</span>${version}${builtinPill}</div>
+          <div class="app-name-line"><span class="app-name">${esc(app.name || id)}</span>${version}${updatePill}${builtinPill}</div>
           <div class="app-desc">${esc(app.description || '暂无描述')}</div>
           ${meta ? `<div class="app-meta">${meta}</div>` : ''}
         </div>
@@ -269,7 +293,10 @@ a{color:var(--accent);text-decoration:none}
     $('launcherVersion').textContent = state.launcher && state.launcher.version ? 'v' + state.launcher.version : '';
     renderAccount();
     const installedList = state.installed || [];
-    $('appCount').textContent = installedList.length ? installedList.length + ' 个应用' : '';
+    const pendingUpdates = (state.updates || []).length;
+    $('appCount').textContent = installedList.length
+      ? (installedList.length + ' 个应用' + (pendingUpdates ? ' · ' + pendingUpdates + ' 个可更新' : ''))
+      : '';
     const grid = $('appGrid');
     if(installedList.length){
       grid.innerHTML = installedList.map(a => cardHtml(a)).join('');
@@ -292,7 +319,7 @@ a{color:var(--accent);text-decoration:none}
     render();
     if(prev && prev.task_id === latest.task_id && prev.status === 'running' && latest.status !== 'running'){
       if(latest.status === 'success'){
-        toast(latest.mode === 'uninstall' ? '已卸载' : '安装完成', 'ok');
+        toast(latest.mode === 'uninstall' ? '已卸载' : (latest.mode === 'update' ? '组件已更新' : '安装完成'), 'ok');
       } else if(latest.status === 'cancelled'){
         toast(latest.message || '已中止并清理', 'ok');
       } else {
@@ -386,6 +413,13 @@ a{color:var(--accent);text-decoration:none}
       busyButtons.add('uninstall:' + id);
       render();
       try { await beginTask('uninstall', id); } finally { busyButtons.delete('uninstall:' + id); render(); }
+      return;
+    }
+    if(act === 'update'){
+      if(task && task.status === 'running'){ toast('已有任务正在进行中', 'err'); return; }
+      busyButtons.add('update:' + id);
+      render();
+      try { await beginTask('update', id); } finally { busyButtons.delete('update:' + id); render(); }
       return;
     }
     if(act === 'cancel'){

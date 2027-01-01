@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -40,6 +41,11 @@ LAUNCHER_VERSION = __version__
 AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "EasyClassDesktop"
 
+# 自动更新巡检：启动后延迟首检，之后每 30 分钟检查一次；目录拉取失败 5 分钟后重试
+AUTO_UPDATE_START_DELAY = 5.0
+AUTO_UPDATE_INTERVAL = 1800.0
+AUTO_UPDATE_RETRY_INTERVAL = 300.0
+
 
 def _autostart_supported() -> bool:
     """仅 Windows 打包版可用；源码直跑时不写注册表，避免指向 Python 解释器。"""
@@ -48,6 +54,31 @@ def _autostart_supported() -> bool:
 
 def _autostart_command() -> str:
     return f'"{Path(sys.executable).resolve()}" --daemon'
+
+
+def _version_key(value) -> tuple:
+    """把版本号拆成可比较的键：数字段按数值比较，字母段按小写字典序，缺失段视为 0。"""
+    parts = []
+    for token in re.split(r"[^0-9A-Za-z]+", str(value or "").strip().lstrip("vV")):
+        if not token:
+            continue
+        if token.isdigit():
+            parts.append((0, int(token), ""))
+        else:
+            parts.append((1, 0, token.lower()))
+    return tuple(parts)
+
+
+def _version_newer(candidate, current) -> bool:
+    """判断 candidate 是否比 current 新；任一为空或无法比较时返回 False（不提示更新）。"""
+    cand = str(candidate or "").strip()
+    cur = str(current or "").strip()
+    if not cand or not cur:
+        return False
+    try:
+        return _version_key(cand) > _version_key(cur)
+    except Exception:
+        return False
 
 
 def _command_exe_path(command: str) -> str:
@@ -123,6 +154,9 @@ class LauncherService:
         self._backend_next_try = {}
         self._webview_session = None
         self.ws_hub = WsHub()
+        # 正在更新中的组件（小写 id）：暂停后端巡检自动拉起，避免文件替换期间被占用
+        self._paused_backends = set()
+        self._update_wake = threading.Event()
         self._account_cache = {
             "user_id": 0,
             "name": "游客",
@@ -140,6 +174,7 @@ class LauncherService:
         threading.Thread(target=self._watch_apps_loop, name="launcher-watch-apps", daemon=True).start()
         threading.Thread(target=self._watch_backends_loop, name="launcher-watch-backends", daemon=True).start()
         threading.Thread(target=self._watch_account_loop, name="launcher-watch-account", daemon=True).start()
+        threading.Thread(target=self._auto_update_loop, name="launcher-auto-update", daemon=True).start()
         self._webview_session = WebviewSession(
             LAUNCHER_TOOL_ID,
             on_event=self._on_webview_event,
@@ -253,6 +288,32 @@ class LauncherService:
             except Exception as exc:  # noqa: BLE001
                 log.exception("写入开机自启动设置失败")
                 return jsonify({"ok": False, "error": f"写入自启动设置失败: {exc}"}), 500
+
+        @app.route("/api/launcher/settings/auto_update", methods=["GET"])
+        def api_auto_update_get():
+            return jsonify({"ok": True, **launcher.get_auto_update_state()})
+
+        @app.route("/api/launcher/settings/auto_update", methods=["POST"])
+        def api_auto_update_set():
+            body = request.get_json(silent=True) or {}
+            if not isinstance(body.get("enabled"), bool):
+                return jsonify({"ok": False, "error": "缺少 enabled 参数"}), 400
+            try:
+                state = launcher.set_auto_update(body["enabled"])
+                return jsonify({"ok": True, **state})
+            except Exception as exc:  # noqa: BLE001
+                log.exception("写入自动更新设置失败")
+                return jsonify({"ok": False, "error": f"写入自动更新设置失败: {exc}"}), 500
+
+        @app.route("/api/launcher/update", methods=["POST"])
+        def api_update():
+            body = request.get_json(silent=True) or {}
+            package_id = str(body.get("package_id") or "").strip()
+            if not package_id:
+                return jsonify({"ok": False, "error": "缺少 package_id"}), 400
+            ok, payload = launcher.start_task("update", package_id)
+            status = 200 if ok else 409
+            return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")}), status
 
         @app.route("/api/launcher/cancel", methods=["POST"])
         def api_cancel():
@@ -608,6 +669,19 @@ class LauncherService:
                 pass
         return self.get_autostart_state()
 
+    # ---------- 设置：自动更新 ----------
+    def get_auto_update_state(self):
+        return {"enabled": bool(self.cfg.get("auto_update"))}
+
+    def set_auto_update(self, enabled: bool):
+        enabled = bool(enabled)
+        self.cfg["auto_update"] = enabled
+        paths.save_config({"auto_update": enabled})
+        self._update_wake.set()
+        self._broadcast_state()
+        log.info("自动更新组件已%s", "开启" if enabled else "关闭")
+        return self.get_auto_update_state()
+
     def _on_webview_event(self, name: str, data: dict):
         log.info("Webview 事件 %s: %s", name, data)
         if name in ("window.closed", "window.evicted"):
@@ -696,17 +770,46 @@ class LauncherService:
         with self._catalog_lock:
             self._catalog_cache = {"ts": time.time(), "packages": packages, "error": error}
         self.ws_hub.broadcast("catalog", {"catalog": packages, "error": error})
+        # 目录更新后重新计算可更新组件并推送 state（主界面/安装页据此显示“更新”）
+        self._broadcast_state()
         return {"packages": packages, "error": error}
 
-    def get_state(self):
-        installed = _scan_installed()
-        return {
-            "ok": True,
-            "launcher": {"version": LAUNCHER_VERSION, "pid": os.getpid(), "url": self.launcher_url},
-            "installed": installed,
-            "install_task": self.get_task(),
-            "account": self.get_account(),
+    def _available_updates(self):
+        """比较已安装组件版本与云端目录版本，返回可更新的组件列表。"""
+        with self._catalog_lock:
+            packages = self._catalog_cache["packages"]
+        if not packages:
+            return []
+        cmap = {
+            str(p.get("id") or "").lower(): p
+            for p in packages
+            if isinstance(p, dict) and p.get("id")
         }
+        out = []
+        for app in _scan_installed():
+            if app.get("builtin"):
+                # 内置组件（FloDot）随客户端安装包更新，不参与云端组件更新
+                continue
+            pkg = cmap.get(str(app["id"]).lower())
+            if not pkg:
+                continue
+            if not _version_newer(pkg.get("version"), app.get("version")):
+                continue
+            out.append(
+                {
+                    "id": app["id"],
+                    "name": app.get("name") or pkg.get("name") or app["id"],
+                    "installed_version": app.get("version") or "",
+                    "version": str(pkg.get("version") or ""),
+                    "description": pkg.get("description") or app.get("description") or "",
+                    "size": int(pkg.get("size") or 0),
+                    "builtin": bool(app.get("builtin")),
+                }
+            )
+        return out
+
+    def get_state(self):
+        return self._make_state(account=self.get_account())
 
     def _cached_account(self):
         with self._lock:
@@ -719,6 +822,8 @@ class LauncherService:
             "installed": _scan_installed() if installed is None else installed,
             "install_task": self.get_task(),
             "account": self._cached_account() if account is None else account,
+            "updates": self._available_updates(),
+            "auto_update": bool(self.cfg.get("auto_update")),
         }
 
     def _watch_apps_loop(self):
@@ -911,6 +1016,9 @@ class LauncherService:
                     log.exception("清理已卸载应用后端失败")
 
                 for app_id, app in declared.items():
+                    if str(app_id).lower() in self._paused_backends:
+                        # 组件正在更新：后台巡检不拉起其后端，避免占用待替换文件
+                        continue
                     runtime_name, info, alive = self._backend_info(app_id)
                     if alive:
                         unhealthy.pop(app_id, None)
@@ -978,18 +1086,98 @@ class LauncherService:
             except Exception:
                 log.exception("Launcher 账号状态监听异常")
 
-    # ---------- 安装/卸载任务 ----------
+    # ---------- 自动更新 ----------
+    def _auto_update_enabled(self) -> bool:
+        return bool(self.cfg.get("auto_update"))
+
+    def _auto_update_loop(self):
+        """周期性拉取云端组件目录；开启自动更新时依次更新有新版本的组件。"""
+        delay = AUTO_UPDATE_START_DELAY
+        while not self._stop.is_set():
+            woken = self._update_wake.wait(timeout=delay)
+            if woken:
+                self._update_wake.clear()
+            if self._stop.is_set():
+                break
+            delay = AUTO_UPDATE_INTERVAL
+            try:
+                data = self.get_catalog(force=bool(woken))
+                if data.get("error"):
+                    delay = AUTO_UPDATE_RETRY_INTERVAL
+                    continue
+                if not self._auto_update_enabled():
+                    continue
+                for item in self._available_updates():
+                    if self._stop.is_set() or not self._auto_update_enabled():
+                        break
+                    if item.get("builtin"):
+                        continue
+                    app_id = str(item.get("id") or "")
+                    if not app_id:
+                        continue
+                    # 等待正在进行的其它任务结束
+                    while not self._stop.is_set():
+                        with self._lock:
+                            cur = self.install_task
+                            busy = bool(cur and cur.get("status") == "running")
+                        if not busy:
+                            break
+                        time.sleep(1.0)
+                    if self._stop.is_set() or not self._auto_update_enabled():
+                        break
+                    ok, task = self.start_task("update", app_id)
+                    if not ok:
+                        log.info("自动更新跳过 %s: %s", app_id, (task or {}).get("message"))
+                        continue
+                    log.info("自动更新开始: %s -> v%s", app_id, item.get("version"))
+                    task_id = task.get("task_id")
+                    while not self._stop.is_set():
+                        with self._lock:
+                            cur = self.install_task
+                            if not cur or cur.get("task_id") != task_id or cur.get("status") != "running":
+                                break
+                        time.sleep(0.5)
+                    with self._lock:
+                        cur = self.install_task
+                        done = cur if (cur and cur.get("task_id") == task_id) else None
+                    if done and done.get("status") == "success":
+                        log.info("自动更新完成: %s -> v%s", app_id, item.get("version"))
+                        try:
+                            widgets.notify(
+                                "组件已更新",
+                                f"{item.get('name') or app_id} 已更新到 v{item.get('version') or ''}",
+                            )
+                        except Exception:
+                            pass
+                    elif done and done.get("status") == "error":
+                        log.warning("自动更新失败: %s: %s", app_id, done.get("error"))
+            except Exception:
+                log.exception("自动更新巡检异常")
+                delay = AUTO_UPDATE_RETRY_INTERVAL
+
+    # ---------- 安装/卸载/更新任务 ----------
     def start_task(self, mode: str, package_id: str):
+        package_id = str(package_id or "").strip()
+        if mode not in ("install", "uninstall", "update"):
+            return False, {"message": f"不支持的任务类型: {mode}"}
         with self._lock:
             current = self.install_task
             if current and current.get("status") == "running":
                 return False, {"message": "已有安装任务正在进行中，请稍候"}
             installed_list = _scan_installed()
+            pid_key = package_id.lower()
             target_app = next(
-                (a for a in installed_list if a["id"].lower() == package_id.lower()), None
+                (a for a in installed_list if a["id"].lower() == pid_key), None
             )
             if mode == "uninstall" and target_app and target_app.get("builtin"):
                 return False, {"message": "内置应用不可卸载"}
+            if mode == "update":
+                if target_app is None:
+                    return False, {"message": "应用未安装，无法更新"}
+                if target_app.get("builtin"):
+                    return False, {"message": "内置组件随客户端一起更新"}
+                # 更新目标统一使用已安装清单中的真实 id（大小写一致）
+                package_id = target_app["id"]
             installed_before = target_app is not None
             task = {
                 "task_id": uuid.uuid4().hex[:12],
@@ -1021,12 +1209,19 @@ class LauncherService:
 
     def _update_task(self, task, **changes):
         terminal = False
+        mode = None
+        package_id = ""
         with self._lock:
             if self.install_task is not task:
                 return
             task.update(changes)
             snapshot = dict(task)
             terminal = snapshot.get("status") in ("success", "error", "cancelled")
+            mode = snapshot.get("mode")
+            package_id = str(snapshot.get("package_id") or "")
+        if terminal and mode == "update":
+            # 更新结束后恢复该组件的后端巡检（成功时会自动拉起新版本后端）
+            self._paused_backends.discard(package_id.lower())
         self.ws_hub.broadcast("task", snapshot)
         if terminal:
             self._broadcast_state()
@@ -1080,7 +1275,7 @@ class LauncherService:
                             shutil.rmtree(entry, ignore_errors=True)
                     else:
                         shutil.rmtree(entry, ignore_errors=True)
-            if mode == "install":
+            if mode in ("install", "update"):
                 if not task.get("installed_before") and target is not None:
                     shutil.rmtree(target, ignore_errors=True)
             elif mode == "uninstall":
@@ -1093,6 +1288,43 @@ class LauncherService:
         except Exception:
             pass
 
+    def _stop_app_for_update(self, package_id: str):
+        """更新前结束目标组件的运行进程/后端并关闭其 WebView 窗口，避免替换文件被占用。"""
+        apps = {a["id"].lower(): a for a in _scan_installed()}
+        app = apps.get(str(package_id or "").lower())
+        if not app:
+            return
+        app_id = app["id"]
+        # 先暂停后端巡检，防止更新期间被自动拉起
+        self._paused_backends.add(app_id.lower())
+        # 通知 Webview 关闭该组件的工具窗口（旧版 Webview 未实现该方法时忽略）
+        try:
+            winfo = paths.read_runtime("webview")
+            if winfo and winfo.get("port") and winfo.get("admin_token"):
+                ipc.hello_call(
+                    int(winfo["port"]),
+                    {"role": "admin", "token": str(winfo["admin_token"])},
+                    "tool.close_windows",
+                    {"tool_id": app_id},
+                    timeout=2.0,
+                )
+        except Exception:
+            log.debug("通知 Webview 关闭组件窗口失败: %s", app_id, exc_info=True)
+        runtime_name, info, _alive = self._backend_info(app_id)
+        if info:
+            self._kill_backend_info(info)
+            try:
+                paths.runtime_file(runtime_name).unlink(missing_ok=True)
+            except Exception:
+                pass
+        try:
+            killed = process.kill_processes_in_dir(app["install_dir"])
+            if killed:
+                log.info("更新前已结束组件 %s 的 %s 个进程", app_id, killed)
+                time.sleep(0.4)
+        except Exception:
+            log.exception("更新前结束组件进程失败: %s", app_id)
+
     def _run_package_manager(self, task):
         mode = task["mode"]
         package_id = task["package_id"]
@@ -1101,9 +1333,14 @@ class LauncherService:
         except FileNotFoundError as exc:
             self._update_task(task, status="error", error=str(exc), message="安装程序缺失")
             return
+        if mode == "update":
+            self._update_task(task, message="正在结束目标组件进程…")
+            self._stop_app_for_update(package_id)
         cloud_base = cloud.active_base() or paths.load_config()["cloud_base"]
-        args = [*base_cmd, mode, "--package-id", package_id, "--install-root", str(paths.apps_dir())]
-        if mode == "install":
+        # 更新复用安装流程：PackageManager 的 install 子命令会按清单差异覆盖并保留其余文件
+        pm_mode = "install" if mode == "update" else mode
+        args = [*base_cmd, pm_mode, "--package-id", package_id, "--install-root", str(paths.apps_dir())]
+        if pm_mode == "install":
             args += ["--catalog-url", f"{cloud_base}/api/packages"]
         log.info("启动 PackageManager: %s", " ".join(str(a) for a in args))
         try:
@@ -1165,7 +1402,7 @@ class LauncherService:
                     )
                 elif kind == "done":
                     final_status = "success"
-                    message = "卸载完成" if mode == "uninstall" else "安装完成"
+                    message = {"uninstall": "卸载完成", "update": "更新完成"}.get(mode, "安装完成")
                     self._update_task(task, status="success", percent=100, message=message, result=evt)
                 elif kind == "error":
                     final_status = "error"
@@ -1188,7 +1425,7 @@ class LauncherService:
 
         if task.get("cancel_requested") and final_status != "success":
             self._cleanup_aborted(task)
-            message = "已中止卸载并清理" if mode == "uninstall" else "已中止安装并清理"
+            message = {"uninstall": "已中止卸载并清理", "update": "已中止更新并清理"}.get(mode, "已中止安装并清理")
             self._update_task(task, status="cancelled", message=message, error=None)
             log.info("PackageManager 已中止并清理: package=%s mode=%s", package_id, mode)
             return

@@ -22,6 +22,8 @@ DEFAULT_CONFIG = {
     "cloud_backup_base": "https://easyclass-cf.zhrhello.top/easycore",
     # 0 表示不限制 WebView 窗口数量
     "webview_max_instances": 0,
+    # 自动更新组件（默认关闭，由设置页开关控制）
+    "auto_update": False,
 }
 
 
@@ -225,6 +227,11 @@ def load_config() -> dict:
         cfg["webview_max_instances"] = max(0, int(raw_max if raw_max is not None else 0))
     except Exception:
         cfg["webview_max_instances"] = 0
+    raw_auto_update = cfg.get("auto_update")
+    if isinstance(raw_auto_update, bool):
+        cfg["auto_update"] = raw_auto_update
+    else:
+        cfg["auto_update"] = str(raw_auto_update or "").strip().lower() in ("1", "true", "yes", "on")
     return cfg
 
 

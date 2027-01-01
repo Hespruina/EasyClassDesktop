@@ -57,6 +57,7 @@ a{color:var(--accent);text-decoration:none}
 .version-pill{font-size:11px;font-family:var(--font-mono);color:var(--text-muted);background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-sm);padding:1px 7px}
 .badge{display:inline-flex;align-items:center;font-size:11px;padding:1px 8px;border-radius:var(--r-sm)}
 .badge.installed{background:var(--success-tint);color:var(--success);border:1px solid rgba(70,177,123,.35)}
+.badge.update{background:var(--accent-tint);color:var(--accent);border:1px solid var(--accent-line)}
 .app-desc{font-size:12.5px;color:var(--text-muted);margin-top:4px;line-height:1.65;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .app-meta{font-size:11.5px;color:var(--text-faint);margin-top:5px;font-family:var(--font-mono)}
 .card-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:auto}
@@ -132,6 +133,7 @@ a{color:var(--accent);text-decoration:none}
   let catalog = null;
   let catalogError = null;
   let installed = [];
+  let updates = [];
   let task = null;
   let taskTimer = null;
   let busyButtons = new Set();
@@ -161,6 +163,14 @@ a{color:var(--accent);text-decoration:none}
   function findInstalled(id){
     return installed.find(a => String(a.id).toLowerCase() === String(id).toLowerCase());
   }
+  function updateFor(id){
+    return (updates || []).find(u => String(u.id).toLowerCase() === String(id).toLowerCase()) || null;
+  }
+  function modeLabel(mode, running){
+    if(mode === 'uninstall') return running ? '卸载中' : '卸载';
+    if(mode === 'update') return running ? '更新中' : '更新';
+    return running ? '安装中' : '安装';
+  }
   function taskFor(packageId){
     if(!task) return null;
     if(String(task.package_id).toLowerCase() !== String(packageId).toLowerCase()) return null;
@@ -170,6 +180,7 @@ a{color:var(--accent);text-decoration:none}
   function cardHtml(app){
     const id = app.id;
     const inst = findInstalled(id);
+    const upd = inst ? updateFor(id) : null;
     const t = taskFor(id);
     const isRunning = t && t.status === 'running';
     const isUninstall = isRunning && t.mode === 'uninstall';
@@ -181,7 +192,8 @@ a{color:var(--accent);text-decoration:none}
       icon = `<img src="${esc(app.icon_url)}" alt="" onerror="this.remove()">`;
     }
     const letter = esc((app.name || id).slice(0,1));
-    const installedBadge = inst ? `<span class="badge installed">已安装</span>` : '';
+    const installedBadge = inst ? `<span class="badge installed">已安装${inst.version ? ' v' + esc(inst.version) : ''}</span>` : '';
+    const updateBadge = upd ? `<span class="badge update">可更新 v${esc(upd.version)}</span>` : '';
     const version = app.version ? `<span class="version-pill">v${esc(app.version)}</span>` : '';
     const metaParts = [];
     if(app.publisher) metaParts.push(esc(app.publisher));
@@ -190,9 +202,10 @@ a{color:var(--accent);text-decoration:none}
 
     let progressHtml = '';
     if(isRunning){
+      const runningText = isUninstall ? '正在卸载…' : (t.mode === 'update' ? '正在更新…' : '正在安装…');
       progressHtml = `<div class="progress-box">
           <div class="progress-line">
-            <span class="progress-msg">${esc(t.message || (isUninstall ? '正在卸载…' : '正在安装…'))}</span>
+            <span class="progress-msg">${esc(t.message || runningText)}</span>
             <span class="progress-pct">${t.percent != null ? t.percent : 0}%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, Math.min(100, t.percent || 0))}%"></div></div>
@@ -204,7 +217,14 @@ a{color:var(--accent);text-decoration:none}
       const ck = 'cancel:' + id;
       const cl = busyButtons.has(ck) ? ' loading' : '';
       actions = `<button class="btn btn-danger btn-sm${cl}" data-act="cancel" data-id="${esc(id)}" ${cl?'disabled':''}><span class="spinner"></span><span class="btn-label">中止</span></button>
-        <button class="btn btn-primary btn-sm loading" disabled><span class="spinner"></span><span class="btn-label">${isUninstall ? '卸载中' : '安装中'}</span></button>`;
+        <button class="btn btn-primary btn-sm loading" disabled><span class="spinner"></span><span class="btn-label">${modeLabel(t.mode, true)}</span></button>`;
+    } else if(inst && upd){
+      const uk = 'update:' + id;
+      const ul = busyButtons.has(uk) ? ' loading' : '';
+      const ik = 'install:' + id;
+      const il = busyButtons.has(ik) ? ' loading' : '';
+      actions = `<button class="btn btn-ghost btn-sm${il}" data-act="install" data-id="${esc(id)}" ${(il||ul||otherRunning)?'disabled':''}><span class="spinner"></span><span class="btn-label">重新安装</span></button>
+        <button class="btn btn-primary btn-sm${ul}" data-act="update" data-id="${esc(id)}" ${(ul||il||otherRunning)?'disabled':''}><span class="spinner"></span><span class="btn-label">更新</span></button>`;
     } else if(inst){
       const key = 'install:' + id;
       const il = busyButtons.has(key) ? ' loading' : '';
@@ -217,9 +237,11 @@ a{color:var(--accent);text-decoration:none}
 
     let footLeft;
     if(t && t.status === 'error'){
-      footLeft = '<span style="color:var(--danger)">' + esc(t.error || '安装失败') + '</span>';
+      footLeft = '<span style="color:var(--danger)">' + esc(t.error || '操作失败') + '</span>';
     } else if(t && t.status === 'cancelled'){
       footLeft = '<span style="color:var(--text-muted)">' + esc(t.message || '已中止并清理') + '</span>';
+    } else if(inst && upd){
+      footLeft = `<span style="color:var(--accent)">发现新版本 v${esc(upd.version)}</span>`;
     } else if(inst){
       footLeft = '已安装到 apps/' + esc(id);
     } else {
@@ -230,7 +252,7 @@ a{color:var(--accent);text-decoration:none}
       <div class="card-top">
         <div class="app-icon">${icon || letter}</div>
         <div style="min-width:0;flex:1">
-          <div class="app-name-line"><span class="app-name">${esc(app.name || id)}</span>${version}${installedBadge}</div>
+          <div class="app-name-line"><span class="app-name">${esc(app.name || id)}</span>${version}${installedBadge}${updateBadge}</div>
           <div class="app-desc">${esc(app.description || '暂无描述')}</div>
           ${meta ? `<div class="app-meta">${meta}</div>` : ''}
         </div>
@@ -276,11 +298,11 @@ a{color:var(--accent);text-decoration:none}
     render();
     if(prev && prev.task_id === latest.task_id && prev.status === 'running' && latest.status !== 'running'){
       if(latest.status === 'success'){
-        toast(latest.mode === 'uninstall' ? '已卸载' : '安装完成，已添加到本地应用列表', 'ok');
+        toast(latest.mode === 'uninstall' ? '已卸载' : (latest.mode === 'update' ? '更新完成' : '安装完成，已添加到本地应用列表'), 'ok');
       } else if(latest.status === 'cancelled'){
-        toast(latest.message || '已中止安装并清理', 'ok');
+        toast(latest.message || '已中止并清理', 'ok');
       } else {
-        toast(latest.error || '安装失败', 'err');
+        toast(latest.error || '操作失败', 'err');
       }
     }
   }
@@ -292,6 +314,7 @@ a{color:var(--accent);text-decoration:none}
     const data = msg.data || {};
     if(msg.event === 'state'){
       installed = data.installed || [];
+      updates = data.updates || [];
       if(data.install_task){
         task = data.install_task;
         if(!lastTask || lastTask.task_id !== data.install_task.task_id) lastTask = data.install_task;
@@ -332,6 +355,7 @@ a{color:var(--accent);text-decoration:none}
       const r = await api('/api/launcher/state');
       if(r.ok && r.data){
         installed = r.data.installed || [];
+        updates = r.data.updates || [];
         task = r.data.install_task || null;
         lastTask = task;
         render();
@@ -368,6 +392,20 @@ a{color:var(--accent);text-decoration:none}
     render();
   }
 
+  async function beginUpdate(packageId){
+    const r = await api('/api/launcher/update', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({package_id: packageId})
+    });
+    if(!r.ok || !r.data || !r.data.ok){
+      toast((r.data && r.data.error) || '更新失败', 'err');
+      return;
+    }
+    task = r.data.task;
+    lastTask = task;
+    render();
+  }
+
   async function cancelCurrentTask(taskId){
     const r = await api('/api/launcher/cancel', {
       method: 'POST', headers: {'Content-Type':'application/json'},
@@ -387,6 +425,12 @@ a{color:var(--accent);text-decoration:none}
       if(task && task.status === 'running'){ toast('已有任务正在进行中', 'err'); return; }
       busyButtons.add('install:' + id); render();
       try { await beginInstall(id); } finally { busyButtons.delete('install:' + id); render(); }
+      return;
+    }
+    if(act === 'update'){
+      if(task && task.status === 'running'){ toast('已有任务正在进行中', 'err'); return; }
+      busyButtons.add('update:' + id); render();
+      try { await beginUpdate(id); } finally { busyButtons.delete('update:' + id); render(); }
       return;
     }
     if(act === 'cancel'){

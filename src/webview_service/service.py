@@ -1221,6 +1221,12 @@ class WebviewService:
                 return {"focused": False}
             self.focus_window(tool_id, window_id)
             return {"focused": True}
+        if method == "tool.close_windows":
+            tool_id = str(params.get("tool_id") or "")
+            if not tool_id:
+                raise ipc.IpcError("缺少 tool_id")
+            self.close_tool_windows(tool_id, notify=False)
+            return {"ok": True}
         if method == "shutdown":
             threading.Thread(target=self._delayed_exit, daemon=True).start()
             return {"ok": True, "message": "EasyClassWebview 即将退出"}

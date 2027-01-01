@@ -28,7 +28,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 
 ## 核心特性
 
-- **应用中心**：主窗口（课易应用中心）展示已安装应用与账号状态，支持启动、卸载、打开安装页浏览云端应用目录并一键安装 / 升级，安装进度通过 WebSocket 实时推送。
+- **应用中心**：主窗口（课易应用中心）展示已安装应用与账号状态，支持启动、卸载、检测并一键更新有云端新版本的组件、打开安装页浏览云端应用目录并一键安装 / 升级，安装与更新进度通过 WebSocket 实时推送。
 - **开机自启动**：安装向导询问是否开机自动启动 EasyClass 后台服务（首次安装为是 / 否单选、默认「是」；覆盖安装 / 升级为按现状预选的复选框；静默安装按默认「是」写入）。登记在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值，启动命令为 `EasyClassLauncher.exe --daemon`（静默后台，不弹主窗口）；卸载时自动清除。主界面左下角的设置按钮可在设置窗口中随时开关。
 - **WebView2 多窗口托管**：所有应用界面运行在独立的原生 WebView 窗口中，由 `EasyClassWebview` 统一持有、恢复与会话鉴权；支持窗口持久化重放、LRU 淘汰、登录 / 账号 / 本地名单 / 前缀等模态子窗口。
 - **统一账号**：桌面端不保存本地密码，账号来自云端 EasyCore。`EasyCore` 本地服务托管云端会话 Cookie，通过专用 WebSocket 长连接与云端同步登录态，支持 SSO 跳转、子用户登录、设备码登录与退出登录。
@@ -174,10 +174,14 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 
 #### 5. 应用中心、安装与卸载
 
-- 应用中心（`src/launcher/web/index.html`）轮询 `/api/launcher/state` 并订阅 `/ws`，展示：账号卡片、已安装应用网格（启动 / 卸载）、安装任务进度与取消、打开「安装组件」窗口；左下角齿轮按钮打开设置窗口。
-- 设置页（`/settings` → `settings.html`，由 Launcher 以独立窗口 `settings` 打开，单实例、不持久化）目前仅提供「开机自动启动」开关：`GET /api/launcher/settings/autostart` 读取状态，`POST` 传入 `{enabled}` 立即写入或删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值（数据为 `"<当前 EasyClassLauncher.exe>" --daemon`）。仅当 Run 值存在且指向当前运行目录时判定为开启（与安装器判定一致）；源码直跑（未打包）时开关禁用并提示仅安装版可用；关闭开关不结束当前正在运行的后台服务。
-- 安装页（`/install` → `install.html`）拉取云端应用目录（`{cloud_base}/api/packages`，带 15 秒缓存，主备对冲），展示可安装 / 可升级应用，发起安装 / 卸载。
-- Launcher 同一时刻只允许一个安装任务，启动 `EasyClassPackageManager <mode> --package-id <id> --install-root <apps_dir>`（安装时附带 `--catalog-url`），逐行解析其 stdout JSON 事件（`progress` / `done` / `error`）并广播；取消任务会结束 PackageManager 并清理暂存目录与回滚点。
+- 应用中心（`src/launcher/web/index.html`）轮询 `/api/launcher/state` 并订阅 `/ws`，展示：账号卡片（离线时保留账号名并标注「离线」）、已安装应用网格（启动 / 卸载 / 发现新版本时显示「更新」按钮）、安装与更新任务进度、打开「安装组件」窗口；左下角齿轮按钮打开设置窗口。
+- 设置页（`/settings` → `settings.html`，由 Launcher 以独立窗口 `settings` 打开，单实例、不持久化）提供两个开关：
+  - 「开机自动启动」：`GET /api/launcher/settings/autostart` 读取状态，`POST` 传入 `{enabled}` 立即写入或删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值（数据为 `"<当前 EasyClassLauncher.exe>" --daemon`）。仅当 Run 值存在且指向当前运行目录时判定为开启（与安装器判定一致）；源码直跑（未打包）时开关禁用并提示仅安装版可用；关闭开关不结束当前正在运行的后台服务。
+  - 「自动更新组件」：`GET / POST /api/launcher/settings/auto_update`（`{enabled}`），持久化到 `config.json` 的 `auto_update`（默认关闭）。开启后 Launcher 启动 5 秒后自动检查云端目录，并每 30 分钟巡检一次（目录拉取失败 5 分钟后重试）；发现已安装组件有新版本且当前无其它任务时依次执行更新，完成后发送桌面通知。
+- 安装页（`/install` → `install.html`）拉取云端应用目录（`{cloud_base}/api/packages`，带 15 秒缓存，主备对冲），展示可安装 / 可升级应用（已安装组件有新版本时显示「可更新」徽标与「更新」按钮，同时保留「重新安装」），发起安装 / 更新 / 卸载。
+- Launcher 按已安装组件清单版本与云端目录版本比较（`_version_key` 逐段数值比较），结果写入 `/api/launcher/state` 的 `updates` 字段并通过 `state` 事件广播。
+- 更新任务（`mode: "update"`，`POST /api/launcher/update` `{package_id}`）复用安装器的差异解压与原子替换流程：开始前暂停该组件的后端巡检、结束其应用进程与后端进程、通知 Webview 关闭该组件的窗口，避免待替换文件被占用；更新成功后恢复后端巡检（新版本后端自动拉起）；内置组件（如 FloDot）随客户端更新，不参与云端更新。
+- Launcher 同一时刻只允许一个安装 / 更新 / 卸载任务，启动 `EasyClassPackageManager <mode> --package-id <id> --install-root <apps_dir>`（安装与更新时附带 `--catalog-url`，更新传入 `install` 子命令以复用差异覆盖流程），逐行解析其 stdout JSON 事件（`progress` / `done` / `error`）并广播；取消任务会结束 PackageManager 并清理暂存目录与回滚点。
 - 安装器（`packagemanager/installer.py`）：
   - 解析目录并读取包元数据（含 `distributions` 分发源列表）；
   - 内置最高优先级 WebDAV 分发源：`https://drive.zhrhello.top/dav/<包ID>/package.zip`（Basic Auth，用户名 / 密码均为 `EasyClassDownloads`），始终先于 metadata 声明的分发源尝试，失败后自动回退云端等其它分发源；
@@ -244,6 +248,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 | `cloud_base` | `https://easyclass.zhrhello.top/easycore` | 云端主地址 |
 | `cloud_backup_base` | `https://easyclass-cf.zhrhello.top/easycore` | 云端备用地址（主地址失败 / 过慢时启用） |
 | `webview_max_instances` | `0` | WebView 窗口数量上限，`0` 表示不限制（超出时按 LRU 淘汰） |
+| `auto_update` | `false` | 是否自动更新已安装的云端组件（设置页「自动更新组件」开关） |
 
 ### 环境变量
 
