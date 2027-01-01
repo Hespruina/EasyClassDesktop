@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 
 from . import (EXIT_ERROR, EXIT_LAYOUT_CANCELLED, EXIT_LAYOUT_REPAIRED,
-               EXIT_OK)
+               EXIT_LAYOUT_UNSAFE, EXIT_OK)
 
 log = logging.getLogger('updater.layout')
 
@@ -488,12 +488,12 @@ def _default_prompt(root, target, reasons) -> str:
     lines += ['  - %s' % item for item in reasons]
     lines += [
         '',
-        '继续在该目录安装/更新，卸载时可能误删不属于 EasyClass 的文件。',
+        '在该目录安装/更新后，卸载时会误删不属于 EasyClass 的文件。',
         '建议立即修复：将 EasyClass 迁移到独立子目录',
         '  %s' % target,
         '',
         '「是」立即修复并继续安装/更新（推荐）',
-        '「否」暂不修复，继续使用当前目录（不推荐）',
+        '「否」暂不修复，终止本次安装/更新（需先手动迁移到独立子目录）',
         '「取消」退出安装/更新',
     ]
     # MB_YESNOCANCEL | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST
@@ -563,8 +563,8 @@ def run_layout(install_dir, *, interactive=True, ask=None) -> int:
                 log.warning('用户取消：安装目录存在风险且未修复')
                 return EXIT_LAYOUT_CANCELLED
             if choice == 'no':
-                log.warning('用户选择暂不修复，将继续在原安装目录操作')
-                return EXIT_OK
+                log.warning('用户选择暂不修复，安装目录风险未消除，终止安装')
+                return EXIT_LAYOUT_UNSAFE
         try:
             result = repair_layout(root, target=target)
         except Exception:  # noqa: BLE001

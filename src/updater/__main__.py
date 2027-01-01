@@ -11,8 +11,9 @@ r"""EasyClassUpdater CLI。
 
     EasyClassUpdater.exe layout --install-dir "<安装目录>" [--silent]
         安装目录安全检查（盘符根 / 混装外部目录）与迁移：
-        0 无需修复（或用户选择暂不修复）/ 40 用户取消 /
+        0 无需修复 / 40 用户取消 /
         41 已迁移到 <安装目录>\EasyClassDesktop，安装器应据此切换 {app} /
+        42 用户拒绝修复且风险未消除，安装器拒绝继续安装 /
         30 异常（原目录未动）
 """
 import argparse

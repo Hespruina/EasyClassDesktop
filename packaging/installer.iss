@@ -163,6 +163,7 @@ const
   UpdaterExitError = 30;
   UpdaterExitLayoutCancelled = 40;
   UpdaterExitLayoutRepaired = 41;
+  UpdaterExitLayoutUnsafe = 42;
 
 function DataRootDir(): String;
 begin
@@ -255,7 +256,7 @@ begin
     WizardForm.DirEdit.Text := TargetDir;
 
   // ---- 安装目录安全：盘符根 / 混装外部目录检测，必要时迁移到子目录 ----
-  // 0 安全（或用户选择暂不修复）/ 40 用户取消 / 41 已迁移 / 其它 异常
+  // 0 安全 / 40 用户取消 / 41 已迁移 / 42 拒绝修复且风险未消除 / 其它 异常
   if WizardSilent then
     Action := 'layout --install-dir "' + TargetDir + '" --silent'
   else
@@ -268,6 +269,12 @@ begin
   if ExitCode = UpdaterExitLayoutCancelled then
   begin
     Result := '已取消安装：安装目录存在误删风险且未修复。';
+    Exit;
+  end;
+  if ExitCode = UpdaterExitLayoutUnsafe then
+  begin
+    Result := '已终止安装：安装目录存在误删风险且未修复。请点击「是」立即修复，' +
+              '或手动把 EasyClass 迁移到独立子目录后重试。';
     Exit;
   end;
   if ExitCode = UpdaterExitLayoutRepaired then

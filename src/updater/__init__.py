@@ -24,7 +24,8 @@ EasyClassUpdater.exe 随安装包分发但**不落地安装目录**：Inno 释�
 - 20  修复尝试后仍有损坏（交互式安装会再弹三选项）；
 - 30  其它失败（updater 自身异常；数据未被改动，原目录保持原样）；
 - 40  layout 模式：用户取消安装（安装目录存在风险且未修复）；
-- 41  layout 模式：已完成迁移，安装器应把 {app} 切到 <原安装目录>\EasyClassDesktop。
+- 41  layout 模式：已完成迁移，安装器应把 {app} 切到 <原安装目录>\EasyClassDesktop；
+- 42  layout 模式：用户拒绝修复但目录风险未消除，安装器应拒绝继续安装。
 
 ## 迁移蓝图怎么写
 
@@ -38,6 +39,7 @@ EXIT_REPAIR_FAILED = 20
 EXIT_ERROR = 30
 EXIT_LAYOUT_CANCELLED = 40
 EXIT_LAYOUT_REPAIRED = 41
+EXIT_LAYOUT_UNSAFE = 42
 
 #: 迁移链的起点：meta.json 缺失（含所有已装 0.0.6 时代的数据）视为基础版本，
 #: 从链首开始逐级进位，首个迁移步骤负责补写 meta。

@@ -13,7 +13,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from updater import (EXIT_ERROR, EXIT_LAYOUT_CANCELLED, EXIT_LAYOUT_REPAIRED,
-                     EXIT_OK, layout)
+                     EXIT_LAYOUT_UNSAFE, EXIT_OK, layout)
 
 
 def make_install(root: Path):
@@ -178,9 +178,9 @@ class RunLayoutFlowTest(unittest.TestCase):
         self.assertEqual(code, EXIT_LAYOUT_CANCELLED)
         self.assertTrue((self.root / 'EasyClassLauncher').is_dir())
 
-    def test_no_returns_ok_without_changes(self):
+    def test_no_returns_unsafe_without_changes(self):
         code = layout.run_layout(self.root, interactive=True, ask=lambda r, t, why: 'no')
-        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(code, EXIT_LAYOUT_UNSAFE)
         self.assertTrue((self.root / 'EasyClassLauncher').is_dir())
         self.assertFalse((self.root / 'EasyClassDesktop').exists())
 
