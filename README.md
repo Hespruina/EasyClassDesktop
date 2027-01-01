@@ -430,7 +430,7 @@ python packaging/build.py --skip-assemble                # 仅编译，不组装
 
 版本号唯一来源为 `src/easyclass_sdk/__init__.py` 的 `__version__`，`build.py` 读取后通过 `/DMyAppVersion=<版本>` 注入 `installer.iss`。
 
-安装脚本要点：仅简体中文界面；可选创建桌面快捷方式；自定义「开机自动启动」询问页位于「附加任务」页之前——首次安装（无卸载注册项）显示是 / 否单选并默认「是」，覆盖安装 / 升级显示复选框并按 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值是否指向当前安装目录预选，静默安装按默认「是」写入，安装收尾阶段写入或删除该值，卸载时清除；卸载时先用 `taskkill /T /F` 结束各核心进程、应用进程与应用后端进程（含 `EasyClassPackageManager.exe`、`RandamerBackend.exe`），随后通过 `[UninstallDelete]` 仅清理 EasyClass 自有子目录（`apps`、`EasyCore`、`EasyClassLauncher`、`EasyClassWebview`、`EasyClassWidgets`、`EasyClassPackageManager`），不再递归删除整个 `{app}`，避免旧版手输目录场景误删用户文件；安装前 `NormalizeInstallDir` 会把用户手输或 `/DIR=` 指定的非独立目录自动补成 `EasyClassDesktop` 子目录；旧版装在盘符根目录或混有外部目录（其中还有子目录、嵌套深度 2）时，`EasyClassUpdater layout` 会弹窗警告并建议迁移到 `<安装目录>\EasyClassDesktop`（同步更新注册表、快捷方式与开机自启动，并通知安装器本次及后续更新均装入该子目录）；安装目录与卸载注册信息位于当前用户下（`PrivilegesRequired=lowest`、`x64compatible`）。用户数据目录 `%LOCALAPPDATA%\EasyClassDesktop` 不随卸载删除。
+安装脚本要点：仅简体中文界面；可选创建桌面快捷方式；自定义「开机自动启动」询问页位于「附加任务」页之前——首次安装（无卸载注册项）显示是 / 否单选并默认「是」，覆盖安装 / 升级显示复选框并按 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `EasyClassDesktop` 值是否指向当前安装目录预选，静默安装按默认「是」写入，安装收尾阶段写入或删除该值，卸载时清除；卸载时先用 `taskkill /T /F` 结束各核心进程、应用进程与应用后端进程（含 `EasyClassPackageManager.exe`、`RandamerBackend.exe`），随后通过 `[UninstallDelete]` 整目录删除 `{app}`（含 `apps\` 下后续安装的应用与运行时产物，避免卸载残留；安全性由安装前目录规整保证：`NormalizeInstallDir` 会把用户手输或 `/DIR=` 指定的非独立目录自动补成 `EasyClassDesktop` 子目录）；旧版装在盘符根目录或混有外部目录（其中还有子目录、嵌套深度 2）时，`EasyClassUpdater layout` 会弹窗警告并建议迁移到 `<安装目录>\EasyClassDesktop`（同步更新注册表、快捷方式与开机自启动，并通知安装器本次及后续更新均装入该子目录）；安装目录与卸载注册信息位于当前用户下（`PrivilegesRequired=lowest`、`x64compatible`）。用户数据目录 `%LOCALAPPDATA%\EasyClassDesktop` 不随卸载删除。
 
 ### 持续集成（GitHub Actions）
 

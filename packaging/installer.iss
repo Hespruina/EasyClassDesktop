@@ -80,17 +80,10 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM EasyTextCounter.exe /T"; Fla
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM FloDot.exe /T"; Flags: runhidden; RunOnceId: "KillFloDot"
 
 [UninstallDelete]
-; 只清理 EasyClass 自有子目录，绝不递归删除整个 {app}：
-; 旧版安装器可能把程序装进用户手选的任意目录（甚至盘符根），
-; 若直接 filesandordirs 删 {app} 会连带抹掉用户自己的文件。
-; 其余由 Inno 登记的 [Files] 会自动移除；apps\ 下含 PackageManager
-; 后续安装的应用（不在安装清单内），需显式清理。
-Type: filesandordirs; Name: "{app}\apps"
-Type: filesandordirs; Name: "{app}\EasyCore"
-Type: filesandordirs; Name: "{app}\EasyClassLauncher"
-Type: filesandordirs; Name: "{app}\EasyClassWebview"
-Type: filesandordirs; Name: "{app}\EasyClassWidgets"
-Type: filesandordirs; Name: "{app}\EasyClassPackageManager"
+; 抹除整个 {app}，连同 apps\ 下后续安装的应用与运行时产物一并清理，避免残留。
+; 安全性由安装前目录规整保证：NormalizeInstallDir 与 updater 的 layout 修复
+; 会把安装目录落在独立子目录 EasyClassDesktop 内，不会波及用户自己的文件。
+Type: filesandordirs; Name: "{app}"
 
 [Code]
 const
