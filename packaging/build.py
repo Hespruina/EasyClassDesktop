@@ -271,14 +271,17 @@ def assemble_install_stage():
         print("已安装内置应用:", dst)
 
     # EasyClassUpdater：独立 staging（不进 INSTALL_STAGE —— 它不落地 {app}，
-    # 由 installer.iss 经 [Files] DestDir={tmp} + ExtractTemporaryFile 释放到临时目录）
+    # 由 installer.iss 经 [Files] DestDir={tmp}\EasyClassUpdater +
+    # ExtractTemporaryFiles 释放到临时目录）。Nuitka 产物是 standalone 目录：exe 依赖
+    # 同目录的 python313.dll 等运行时文件，必须整目录进安装包；只拷 exe 会在安装时
+    # 因缺少 python313.dll 无法启动。
     updater_dist = BUILD_DIR / "EasyClassUpdater.dist"
-    if not updater_dist.exists():
+    if not (updater_dist / "EasyClassUpdater.exe").is_file():
         raise SystemExit(f"缺少构建产物: {updater_dist}")
     updater_stage = DIST / "updater"
-    updater_stage.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(updater_dist / "EasyClassUpdater.exe",
-                 updater_stage / "EasyClassUpdater.exe")
+    if updater_stage.exists():
+        shutil.rmtree(updater_stage)
+    shutil.copytree(updater_dist, updater_stage)
     print("已组装更新器:", updater_stage)
     print("已组装安装目录:", INSTALL_STAGE)
 

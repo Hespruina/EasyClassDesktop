@@ -43,11 +43,14 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "{app}\apps"
 
 [Files]
+; EasyClassUpdater：仅存在于安装程序内 —— 释放到临时目录（[Code] 里
+; ExtractTemporaryFiles 调起），安装完成后随临时目录清理，不落地 {app}。
+; Nuitka standalone 产物依赖同目录运行时（python313.dll 等），必须整目录打包，
+; 在 {tmp}\EasyClassUpdater 下保持 .dist 原布局；放在 [Files] 顶部以缩短
+; solid 压缩下的按需解压耗时。
+Source: "..\dist\updater\*"; DestDir: "{tmp}\EasyClassUpdater"; Flags: dontcopy noencryption recursesubdirs createallsubdirs
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\install\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; EasyClassUpdater：仅存在于安装程序内 —— 释放到临时目录（[Code] 里
-; ExtractTemporaryFile 调起），安装完成后随临时目录清理，不落地 {app}
-Source: "..\dist\updater\EasyClassUpdater.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 
 ; 卸载清理见文末 [UninstallRun] 与 [UninstallDelete]（结束全部核心/应用/后端进程后抹除整个 {app} 目录）
 
@@ -159,9 +162,14 @@ begin
   Result := ExpandConstant('{localappdata}\EasyClassDesktop');
 end;
 
+function UpdaterExePath(): String;
+begin
+  Result := ExpandConstant('{tmp}\EasyClassUpdater\EasyClassUpdater.exe');
+end;
+
 function RunUpdater(const Params: String; var ExitCode: Integer): Boolean;
 begin
-  Result := Exec(ExpandConstant('{tmp}\EasyClassUpdater.exe'), Params, '',
+  Result := Exec(UpdaterExePath(), Params, ExtractFileDir(UpdaterExePath()),
                  SW_SHOW, ewWaitUntilTerminated, ExitCode);
 end;
 
@@ -175,7 +183,8 @@ begin
   if not DirExists(DataRoot) then
     Exit;  // 首次安装：无历史数据，不需要迁移
 
-  ExtractTemporaryFile('EasyClassUpdater.exe');
+  // 整目录释放（含 python313.dll 等运行时），通配符在 Inno 7 下递归覆盖子目录
+  ExtractTemporaryFiles('{tmp}\EasyClassUpdater\*');
 
   // 第一阶段：只读检测（0 健康 / 10 损坏 / 30 自身异常）
   if not RunUpdater('check --data-root "' + DataRoot + '"', ExitCode) then
