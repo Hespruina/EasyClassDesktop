@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QSystemTrayIcon
 
 from easyclass_sdk import ipc, launcher, lifecycle, log as log_mod, paths, process, supervision
@@ -141,12 +141,13 @@ class WidgetsApp:
 
         self.tray = QSystemTrayIcon(self.icon, self.app)
         self.tray.setToolTip("EasyClass 课易")
+        # 不调用 tray.setContextMenu()：Windows 上 Qt 会给托盘挂原生 QWindowsPopupMenu(HMENU)，
+        # 右键时先 emit aboutToShow 再 TrackPopupMenu 已生成的菜单句柄；此时在 aboutToShow 里
+        # 重建 QMenu（clear() 会同步删除动作）菜单句柄与平台菜单项不同步，表现为第一次右键不弹菜单。
+        # 改为由 activated(Context) 手动重建并 popup，走 Qt 自绘 QMenu 弹窗，每次右键都能拿到最新菜单。
         self.menu = QMenu()
         self._flodot_submenu = None
         self.flodot = None
-        self.menu.aboutToShow.connect(self._rebuild_menu)
-        self._rebuild_menu()
-        self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
@@ -161,10 +162,8 @@ class WidgetsApp:
         self.timer.start(25)
 
     def _rebuild_menu(self):
-        old_actions = list(self.menu.actions())
+        # QMenu.clear() 会同步 delete 掉以 self.menu 为父对象的旧 QAction，不能再对旧动作调用 deleteLater()
         self.menu.clear()
-        for action in old_actions:
-            action.deleteLater()
         if self._flodot_submenu is not None:
             try:
                 self._flodot_submenu.deleteLater()
@@ -252,8 +251,20 @@ class WidgetsApp:
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_tray_activated(self, reason):
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+        if reason == QSystemTrayIcon.Context:
+            self._show_tray_menu()
+        elif reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self._call_launcher_async("launcher.show")
+
+    def _show_tray_menu(self):
+        try:
+            if self.menu.isVisible():
+                self.menu.close()
+                return
+            self._rebuild_menu()
+            self.menu.popup(QCursor.pos())
+        except Exception:
+            log.exception("显示托盘菜单失败")
 
     def _quit_all(self):
         """托盘退出：后台通知 Launcher 统一清理，避免阻塞托盘线程或退出时反向拉起服务。"""
