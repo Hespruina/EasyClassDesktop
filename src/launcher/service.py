@@ -53,6 +53,23 @@ ADMIN_GUIDE_DURATION = 6.0
 # 等待用户响应 UAC / 提权助手启动的超时（秒）
 ADMIN_ENSURE_TIMEOUT = 3600.0
 
+# 安装/更新共享并发名额：默认 3，可在设置中调整（1-10）
+TASK_CONCURRENCY_DEFAULT = 3
+TASK_CONCURRENCY_MIN = 1
+TASK_CONCURRENCY_MAX = 10
+# 已结束任务历史的本地保留条数（按结束时间淘汰）
+TASK_HISTORY_KEEP = 200
+# 任务状态：运行中与排队中的任务占用同包互斥；安装/更新占用并发名额，卸载不占
+TASK_ACTIVE_STATUSES = ("queued", "running")
+
+
+def _clamp_concurrency(value) -> int:
+    try:
+        num = int(value)
+    except Exception:
+        num = TASK_CONCURRENCY_DEFAULT
+    return max(TASK_CONCURRENCY_MIN, min(TASK_CONCURRENCY_MAX, num))
+
 
 def _autostart_supported() -> bool:
     """仅 Windows 打包版可用；源码直跑时不写注册表，避免指向 Python 解释器。"""
@@ -152,9 +169,13 @@ class LauncherService:
         self._lock = threading.RLock()
         self._catalog_lock = threading.Lock()
         self._catalog_cache = {"ts": 0.0, "packages": None, "error": None}
-        self.install_task = None
+        # 多任务：task_id -> 任务字典（保持插入顺序，排队按此顺序补位）
+        self.tasks = {}
+        # task_id -> PackageManager 子进程
+        self._pm_procs = {}
+        self._history_path = paths.app_data_dir() / "launcher_tasks.json"
+        self._load_task_history()
         self.main_window_requested = False
-        self._pm_proc = None
         self._shutting_down = False
         self._backend_spawn_lock = threading.Lock()
         self._backend_failures = {}
@@ -173,6 +194,90 @@ class LauncherService:
             "is_guest": True,
         }
         self._account_cache_at = 0.0
+
+    # ---------- 任务历史与并发设置 ----------
+    def _load_task_history(self):
+        data = paths.read_json(self._history_path, {})
+        raw = data.get("tasks") if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            return
+        now = time.time()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            task_id = str(item.get("task_id") or "").strip()
+            package_id = str(item.get("package_id") or "").strip()
+            mode = str(item.get("mode") or "").strip()
+            if not task_id or not package_id or mode not in ("install", "update", "uninstall") or task_id in self.tasks:
+                continue
+            status = str(item.get("status") or "error")
+            task = {
+                "task_id": task_id,
+                "mode": mode,
+                "package_id": package_id,
+                "package_name": str(item.get("package_name") or package_id),
+                "status": status,
+                "percent": int(item.get("percent") or 0),
+                "message": str(item.get("message") or ""),
+                "error": item.get("error"),
+                "queued_at": float(item.get("queued_at") or item.get("started_at") or now),
+                "started_at": item.get("started_at"),
+                "finished_at": item.get("finished_at"),
+                "cancel_requested": False,
+                "installed_before": bool(item.get("installed_before")),
+            }
+            if status in TASK_ACTIVE_STATUSES:
+                # 上次退出时未结束的任务：统一标记为已中断，不自动恢复
+                task["status"] = "interrupted"
+                task["message"] = "已中断"
+                task["finished_at"] = now
+            self.tasks[task_id] = task
+        self._prune_history_locked()
+
+    def _task_to_record(self, task) -> dict:
+        return {
+            "task_id": task["task_id"],
+            "mode": task["mode"],
+            "package_id": task["package_id"],
+            "package_name": task.get("package_name") or task["package_id"],
+            "status": task["status"],
+            "percent": int(task.get("percent") or 0),
+            "message": task.get("message") or "",
+            "error": task.get("error"),
+            "queued_at": task.get("queued_at"),
+            "started_at": task.get("started_at"),
+            "finished_at": task.get("finished_at"),
+            "installed_before": bool(task.get("installed_before")),
+        }
+
+    def _prune_history_locked(self):
+        finished = [t for t in self.tasks.values() if t["status"] not in TASK_ACTIVE_STATUSES]
+        if len(finished) <= TASK_HISTORY_KEEP:
+            return
+        finished.sort(key=lambda t: float(t.get("finished_at") or 0.0))
+        for task in finished[: len(finished) - TASK_HISTORY_KEEP]:
+            self.tasks.pop(task["task_id"], None)
+
+    def _save_task_history(self):
+        with self._lock:
+            self._prune_history_locked()
+            records = [self._task_to_record(t) for t in self.tasks.values()]
+        try:
+            paths.write_json_atomic(self._history_path, {"version": 1, "tasks": records})
+        except Exception:
+            log.exception("保存任务历史失败")
+
+    def get_concurrency(self) -> int:
+        return _clamp_concurrency(self.cfg.get("task_concurrency", TASK_CONCURRENCY_DEFAULT))
+
+    def set_concurrency(self, limit) -> int:
+        value = _clamp_concurrency(limit)
+        self.cfg["task_concurrency"] = value
+        paths.save_config({"task_concurrency": value})
+        self._schedule_tasks()
+        self._broadcast_tasks()
+        log.info("安装/更新并发上限已调整为 %s", value)
+        return value
 
     # ---------- 启动 ----------
     def start(self, show_ui: bool = True):
@@ -240,6 +345,14 @@ class LauncherService:
         def settings_page():
             return send_from_directory(str(launcher.web_dir), "settings.html")
 
+        @app.route("/tasks")
+        def tasks_page():
+            return send_from_directory(str(launcher.web_dir), "tasks.html")
+
+        @app.route("/welcome")
+        def welcome_page():
+            return send_from_directory(str(launcher.web_dir), "welcome.html")
+
         @app.route("/logo.png")
         def logo_png():
             logo = paths.resources_dir() / "logo.png"
@@ -284,6 +397,74 @@ class LauncherService:
                 return jsonify({"ok": True})
             except Exception as exc:  # noqa: BLE001
                 return jsonify({"ok": False, "error": str(exc)}), 500
+
+        @app.route("/api/launcher/tasks_window", methods=["POST"])
+        def api_tasks_window():
+            try:
+                launcher.open_tasks_window()
+                return jsonify({"ok": True})
+            except Exception as exc:  # noqa: BLE001
+                return jsonify({"ok": False, "error": str(exc)}), 500
+
+        @app.route("/api/launcher/tasks", methods=["GET"])
+        def api_tasks():
+            return jsonify({"ok": True, **launcher.get_tasks_payload()})
+
+        @app.route("/api/launcher/retry", methods=["POST"])
+        def api_retry():
+            body = request.get_json(silent=True) or {}
+            task_id = str(body.get("task_id") or "").strip()
+            if not task_id:
+                return jsonify({"ok": False, "error": "缺少 task_id"}), 400
+            ok, payload = launcher.retry_task(task_id)
+            status = 200 if ok else 409
+            return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")}), status
+
+        @app.route("/api/launcher/settings/concurrency", methods=["GET"])
+        def api_concurrency_get():
+            return jsonify(
+                {
+                    "ok": True,
+                    "limit": launcher.get_concurrency(),
+                    "min": TASK_CONCURRENCY_MIN,
+                    "max": TASK_CONCURRENCY_MAX,
+                }
+            )
+
+        @app.route("/api/launcher/settings/concurrency", methods=["POST"])
+        def api_concurrency_set():
+            body = request.get_json(silent=True) or {}
+            if "limit" not in body:
+                return jsonify({"ok": False, "error": "缺少 limit 参数"}), 400
+            try:
+                value = int(body.get("limit"))
+            except Exception:
+                return jsonify({"ok": False, "error": "limit 参数格式无效"}), 400
+            if value < TASK_CONCURRENCY_MIN or value > TASK_CONCURRENCY_MAX:
+                return jsonify(
+                    {"ok": False, "error": f"并发上限需在 {TASK_CONCURRENCY_MIN}–{TASK_CONCURRENCY_MAX} 之间"}
+                ), 400
+            limit = launcher.set_concurrency(value)
+            return jsonify({"ok": True, "limit": limit})
+
+        @app.route("/api/launcher/welcome", methods=["GET"])
+        def api_welcome():
+            force = request.args.get("refresh") in ("1", "true", "yes")
+            return jsonify({"ok": True, **launcher.get_welcome_state(force=force)})
+
+        @app.route("/api/launcher/welcome/install", methods=["POST"])
+        def api_welcome_install():
+            body = request.get_json(silent=True) or {}
+            ids = body.get("package_ids")
+            if not isinstance(ids, list) or not ids:
+                return jsonify({"ok": False, "error": "请至少选择一个要安装的组件"}), 400
+            names = body.get("names") if isinstance(body.get("names"), dict) else {}
+            return jsonify(launcher.start_welcome_installs(ids, names))
+
+        @app.route("/api/launcher/welcome/complete", methods=["POST"])
+        def api_welcome_complete():
+            launcher.mark_welcome_done()
+            return jsonify({"ok": True, "done": True})
 
         @app.route("/api/launcher/settings/autostart", methods=["GET"])
         def api_autostart_get():
@@ -340,7 +521,9 @@ class LauncherService:
             package_id = str(body.get("package_id") or "").strip()
             if not package_id:
                 return jsonify({"ok": False, "error": "缺少 package_id"}), 400
-            ok, payload = launcher.start_task("update", package_id)
+            ok, payload = launcher.start_task(
+                "update", package_id, package_name=str(body.get("package_name") or "").strip()
+            )
             status = 200 if ok else 409
             return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")}), status
 
@@ -357,7 +540,9 @@ class LauncherService:
             package_id = str(body.get("package_id") or "").strip()
             if not package_id:
                 return jsonify({"ok": False, "error": "缺少 package_id"}), 400
-            ok, payload = launcher.start_task("install", package_id)
+            ok, payload = launcher.start_task(
+                "install", package_id, package_name=str(body.get("package_name") or "").strip()
+            )
             status = 200 if ok else 409
             return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")}), status
 
@@ -372,7 +557,9 @@ class LauncherService:
             package_id = str(body.get("package_id") or "").strip()
             if not package_id:
                 return jsonify({"ok": False, "error": "缺少 package_id"}), 400
-            ok, payload = launcher.start_task("uninstall", package_id)
+            ok, payload = launcher.start_task(
+                "uninstall", package_id, package_name=str(body.get("package_name") or "").strip()
+            )
             status = 200 if ok else 409
             return jsonify({"ok": ok, "task": payload, "error": None if ok else payload.get("message")}), status
 
@@ -417,10 +604,7 @@ class LauncherService:
 
         @sock.route("/ws")
         def ws_events(ws):
-            initial = [("state", launcher.get_state())]
-            task = launcher.get_task()
-            if task:
-                initial.append(("task", task))
+            initial = [("state", launcher.get_state()), ("tasks", launcher.get_tasks_payload())]
             cached = launcher.get_cached_catalog()
             if cached is not None:
                 initial.append(("catalog", cached))
@@ -581,9 +765,12 @@ class LauncherService:
                 except Exception:
                     pass
             self.main_window_requested = True
+        main_url = self.launcher_url
+        if not bool(self.cfg.get("welcome_done")):
+            main_url = self.launcher_url.rstrip("/") + "/welcome"
         session.create_window(
             "main",
-            url=self.launcher_url,
+            url=main_url,
             title="EasyClass 课易",
             width=1180,
             height=780,
@@ -591,7 +778,7 @@ class LauncherService:
             min_height=640,
             capabilities=["notify", "fileDialog", "account", "window"],
         )
-        log.info("已请求显示课易主窗口 -> %s", self.launcher_url)
+        log.info("已请求显示课易主窗口 -> %s", main_url)
 
     def open_easycore(self):
         session = self._webview_session
@@ -695,6 +882,31 @@ class LauncherService:
             persist=False,
         )
         log.info("已请求打开设置窗口 -> %s", url)
+
+    def open_tasks_window(self):
+        session = self._webview_session
+        if session is None:
+            return
+        with self._lock:
+            if "tasks" in session.desired:
+                try:
+                    session.focus_window("tasks")
+                    return
+                except Exception:
+                    pass
+        url = self.launcher_url.rstrip("/") + "/tasks"
+        session.create_window(
+            "tasks",
+            url=url,
+            title="任务中心",
+            width=900,
+            height=680,
+            min_width=640,
+            min_height=500,
+            capabilities=["notify", "window"],
+            persist=False,
+        )
+        log.info("已请求打开任务中心窗口 -> %s", url)
 
     # ---------- 设置：开机自动启动 ----------
     def _read_normal_autostart(self) -> bool:
@@ -885,8 +1097,6 @@ class LauncherService:
             if window_id == "main":
                 with self._lock:
                     self.main_window_requested = False
-            if window_id == "install":
-                self.cancel_task()
 
     # ---------- 账户 ----------
     def get_account(self, force: bool = False, timeout: float = 35.0):
@@ -1014,6 +1224,8 @@ class LauncherService:
             "launcher": {"version": LAUNCHER_VERSION, "pid": os.getpid(), "url": self.launcher_url},
             "installed": _scan_installed() if installed is None else installed,
             "install_task": self.get_task(),
+            "tasks": self.get_tasks(),
+            "concurrency": self.get_concurrency(),
             "account": self._cached_account() if account is None else account,
             "updates": self._available_updates(),
             "auto_update": bool(self.cfg.get("auto_update")),
@@ -1308,17 +1520,22 @@ class LauncherService:
                     app_id = str(item.get("id") or "")
                     if not app_id:
                         continue
-                    # 等待正在进行的其它任务结束
+                    # 等待同一组件先前的任务结束（同包互斥）
                     while not self._stop.is_set():
                         with self._lock:
-                            cur = self.install_task
-                            busy = bool(cur and cur.get("status") == "running")
-                        if not busy:
+                            busy_same = any(
+                                str(t.get("package_id") or "").lower() == app_id.lower()
+                                and t.get("status") in TASK_ACTIVE_STATUSES
+                                for t in self.tasks.values()
+                            )
+                        if not busy_same:
                             break
                         time.sleep(1.0)
                     if self._stop.is_set() or not self._auto_update_enabled():
                         break
-                    ok, task = self.start_task("update", app_id)
+                    ok, task = self.start_task(
+                        "update", app_id, package_name=str(item.get("name") or "")
+                    )
                     if not ok:
                         log.info("自动更新跳过 %s: %s", app_id, (task or {}).get("message"))
                         continue
@@ -1326,13 +1543,14 @@ class LauncherService:
                     task_id = task.get("task_id")
                     while not self._stop.is_set():
                         with self._lock:
-                            cur = self.install_task
-                            if not cur or cur.get("task_id") != task_id or cur.get("status") != "running":
-                                break
+                            cur = self.tasks.get(task_id)
+                            active = bool(cur and cur.get("status") in TASK_ACTIVE_STATUSES)
+                        if not active:
+                            break
                         time.sleep(0.5)
                     with self._lock:
-                        cur = self.install_task
-                        done = cur if (cur and cur.get("task_id") == task_id) else None
+                        cur = self.tasks.get(task_id)
+                        done = dict(cur) if cur else None
                     if done and done.get("status") == "success":
                         log.info("自动更新完成: %s -> v%s", app_id, item.get("version"))
                         try:
@@ -1348,20 +1566,118 @@ class LauncherService:
                 log.exception("自动更新巡检异常")
                 delay = AUTO_UPDATE_RETRY_INTERVAL
 
+    # ---------- 欢迎页 ----------
+    def get_welcome_state(self, force: bool = False):
+        data = self.get_catalog(force=force)
+        installed_ids = {str(a.get("id") or "").lower() for a in _scan_installed()}
+        installed_ids.discard("")
+        packages = [
+            p
+            for p in (data.get("packages") or [])
+            if str(p.get("id") or "").lower() not in installed_ids
+        ]
+        return {
+            "done": bool(self.cfg.get("welcome_done")),
+            "packages": packages,
+            "error": data.get("error"),
+        }
+
+    def mark_welcome_done(self):
+        self.cfg["welcome_done"] = True
+        paths.save_config({"welcome_done": True})
+        log.info("已写入首次引导完成标记")
+
+    def start_welcome_installs(self, package_ids, names=None):
+        names = names or {}
+        started = []
+        errors = []
+        for raw in package_ids:
+            pid = str(raw or "").strip()
+            if not pid:
+                continue
+            name = str(names.get(pid) or names.get(pid.lower()) or pid)
+            ok, payload = self.start_task("install", pid, package_name=name)
+            if ok:
+                started.append(payload)
+            else:
+                errors.append(
+                    {
+                        "package_id": pid,
+                        "package_name": name,
+                        "message": (payload or {}).get("message") if isinstance(payload, dict) else "启动失败",
+                    }
+                )
+        return {"ok": True, "started": started, "errors": errors}
+
     # ---------- 安装/卸载/更新任务 ----------
-    def start_task(self, mode: str, package_id: str):
+    @staticmethod
+    def _task_snapshot(task) -> dict:
+        return {
+            "task_id": task["task_id"],
+            "mode": task["mode"],
+            "package_id": task["package_id"],
+            "package_name": task.get("package_name") or task["package_id"],
+            "status": task["status"],
+            "percent": int(task.get("percent") or 0),
+            "message": task.get("message") or "",
+            "error": task.get("error"),
+            "queued_at": task.get("queued_at"),
+            "started_at": task.get("started_at"),
+            "finished_at": task.get("finished_at"),
+            "cancel_requested": bool(task.get("cancel_requested")),
+        }
+
+    def get_tasks(self):
+        with self._lock:
+            return [self._task_snapshot(t) for t in self.tasks.values()]
+
+    def get_tasks_payload(self):
+        with self._lock:
+            tasks = [self._task_snapshot(t) for t in self.tasks.values()]
+            running = sum(1 for t in tasks if t["status"] == "running")
+            queued = sum(1 for t in tasks if t["status"] == "queued")
+            limit = self.get_concurrency()
+        return {"tasks": tasks, "concurrency": limit, "running": running, "queued": queued}
+
+    def _broadcast_tasks(self):
+        try:
+            self.ws_hub.broadcast("tasks", self.get_tasks_payload())
+        except Exception:
+            log.exception("广播任务列表失败")
+
+    def _broadcast_task(self, snapshot):
+        try:
+            self.ws_hub.broadcast("task", snapshot)
+        except Exception:
+            log.exception("广播任务状态失败")
+
+    def _active_package_busy_locked(self, package_id: str, exclude_task_id: str = "") -> bool:
+        key = str(package_id or "").lower()
+        for tid, t in self.tasks.items():
+            if tid == exclude_task_id:
+                continue
+            if str(t.get("package_id") or "").lower() == key and t.get("status") in TASK_ACTIVE_STATUSES:
+                return True
+        return False
+
+    def _occupied_slots_locked(self) -> int:
+        """统计安装/更新正在占用的并发名额；卸载不占名额、不受并发上限限制。"""
+        return sum(
+            1
+            for t in self.tasks.values()
+            if t.get("mode") in ("install", "update") and t.get("status") == "running"
+        )
+
+    def start_task(self, mode: str, package_id: str, package_name: str = ""):
         package_id = str(package_id or "").strip()
         if mode not in ("install", "uninstall", "update"):
             return False, {"message": f"不支持的任务类型: {mode}"}
+        if not package_id:
+            return False, {"message": "缺少软件包 ID"}
         with self._lock:
-            current = self.install_task
-            if current and current.get("status") == "running":
-                return False, {"message": "已有安装任务正在进行中，请稍候"}
             installed_list = _scan_installed()
             pid_key = package_id.lower()
-            target_app = next(
-                (a for a in installed_list if a["id"].lower() == pid_key), None
-            )
+            target_app = next((a for a in installed_list if a["id"].lower() == pid_key), None)
             if mode == "uninstall" and target_app and target_app.get("builtin"):
                 return False, {"message": "内置应用不可卸载"}
             if mode == "update":
@@ -1371,53 +1687,117 @@ class LauncherService:
                     return False, {"message": "内置组件随客户端一起更新"}
                 # 更新目标统一使用已安装清单中的真实 id（大小写一致）
                 package_id = target_app["id"]
-            installed_before = target_app is not None
+            if self._active_package_busy_locked(package_id):
+                return False, {"message": f"「{package_name or package_id}」已有任务正在进行或排队中"}
+            now = time.time()
             task = {
                 "task_id": uuid.uuid4().hex[:12],
                 "mode": mode,
                 "package_id": package_id,
-                "status": "running",
+                "package_name": str(package_name or (target_app or {}).get("name") or package_id),
+                "status": "queued",
                 "percent": 0,
-                "message": "准备中…",
+                "message": "排队中…",
                 "error": None,
-                "result": None,
-                "started_at": time.time(),
+                "queued_at": now,
+                "started_at": None,
+                "finished_at": None,
                 "cancel_requested": False,
-                "installed_before": installed_before,
+                "installed_before": target_app is not None,
             }
-            self.install_task = task
-            snapshot = dict(task)
-        self.ws_hub.broadcast("task", snapshot)
-        threading.Thread(target=self._run_package_manager, args=(task,), name="pm-task", daemon=True).start()
-        return True, task
+            self.tasks[task["task_id"]] = task
+            snapshot = self._task_snapshot(task)
+        self._save_task_history()
+        self._broadcast_task(snapshot)
+        self._schedule_tasks()
+        with self._lock:
+            current = self.tasks.get(task["task_id"])
+            final = self._task_snapshot(current) if current else snapshot
+        return True, final
+
+    def _schedule_tasks(self):
+        """按队列顺序补位：安装/更新受并发上限约束，卸载立即执行。"""
+        to_run = []
+        snapshots = []
+        with self._lock:
+            limit = self.get_concurrency()
+            slots = self._occupied_slots_locked()
+            for task in self.tasks.values():
+                if task.get("status") != "queued" or task.get("cancel_requested"):
+                    continue
+                if task.get("mode") in ("install", "update"):
+                    if slots >= limit:
+                        continue
+                    slots += 1
+                task["status"] = "running"
+                task["started_at"] = time.time()
+                task["message"] = "准备中…"
+                to_run.append(task)
+                snapshots.append(self._task_snapshot(task))
+        if not to_run:
+            return
+        self._save_task_history()
+        for snap in snapshots:
+            self._broadcast_task(snap)
+        for task in to_run:
+            threading.Thread(
+                target=self._run_task, args=(task,), name=f"pm-{task['task_id']}", daemon=True
+            ).start()
+        self._broadcast_tasks()
+
+    def _run_task(self, task):
+        try:
+            self._run_package_manager(task)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("任务执行异常: %s", task.get("task_id"))
+            if task.get("status") in TASK_ACTIVE_STATUSES:
+                self._update_task(task, status="error", error=str(exc), message="安装进程异常")
+        finally:
+            with self._lock:
+                self._pm_procs.pop(task.get("task_id"), None)
+            self._schedule_tasks()
+            self._broadcast_tasks()
 
     def get_task(self, task_id=None):
         with self._lock:
-            task = self.install_task
-            if not task:
-                return None
-            if task_id and task.get("task_id") != task_id:
-                return task
-            return dict(task)
+            if task_id:
+                task = self.tasks.get(task_id)
+                return self._task_snapshot(task) if task else None
+            # 无 task_id：优先返回运行中/排队中的任务，其次返回最近一条任务记录
+            active = [t for t in self.tasks.values() if t.get("status") in TASK_ACTIVE_STATUSES]
+            if active:
+                return self._task_snapshot(active[0])
+            if self.tasks:
+                return self._task_snapshot(list(self.tasks.values())[-1])
+            return None
 
     def _update_task(self, task, **changes):
-        terminal = False
-        mode = None
-        package_id = ""
         with self._lock:
-            if self.install_task is not task:
+            current = self.tasks.get(task.get("task_id"))
+            if current is not task:
                 return
+            old_status = task.get("status")
             task.update(changes)
-            snapshot = dict(task)
-            terminal = snapshot.get("status") in ("success", "error", "cancelled")
-            mode = snapshot.get("mode")
-            package_id = str(snapshot.get("package_id") or "")
-        if terminal and mode == "update":
+            new_status = task.get("status")
+            if new_status in ("success", "error", "cancelled", "interrupted") and old_status in TASK_ACTIVE_STATUSES:
+                if not task.get("finished_at"):
+                    task["finished_at"] = time.time()
+            status_changed = new_status != old_status
+            snapshot = self._task_snapshot(task)
+        if (
+            status_changed
+            and snapshot["status"] in ("success", "error", "cancelled", "interrupted")
+            and snapshot["mode"] == "update"
+        ):
             # 更新结束后恢复该组件的后端巡检（成功时会自动拉起新版本后端）
-            self._paused_backends.discard(package_id.lower())
-        self.ws_hub.broadcast("task", snapshot)
-        if terminal:
-            self._broadcast_state()
+            self._paused_backends.discard(str(snapshot["package_id"]).lower())
+        if status_changed:
+            self._save_task_history()
+        self._broadcast_task(snapshot)
+        if status_changed:
+            self._broadcast_tasks()
+            if snapshot["status"] in ("success", "error", "cancelled", "interrupted"):
+                self._broadcast_state()
 
     def _broadcast_state(self):
         if not self.ws_hub.has_clients():
@@ -1425,20 +1805,52 @@ class LauncherService:
         self.ws_hub.broadcast("state", self._make_state())
 
     def cancel_task(self, task_id=None):
+        cancelled_queued = False
+        proc = None
         with self._lock:
-            task = self.install_task
-            if not task or task.get("status") != "running":
-                return False, {"message": "当前没有进行中的任务"}
-            if task_id and task.get("task_id") != task_id:
-                return False, {"message": "任务已变化，请刷新后重试"}
-            task["cancel_requested"] = True
-            task["message"] = "正在中止并清理…"
-            snapshot = dict(task)
-            proc = self._pm_proc
-        self.ws_hub.broadcast("task", snapshot)
-        if proc is not None and proc.poll() is None:
+            target = None
+            if task_id:
+                target = self.tasks.get(task_id)
+            else:
+                for t in self.tasks.values():
+                    if t.get("status") in TASK_ACTIVE_STATUSES:
+                        target = t
+                        break
+            if target is None or target.get("status") not in TASK_ACTIVE_STATUSES:
+                return False, {"message": "当前没有可中止的任务"}
+            if target.get("status") == "queued":
+                target["cancel_requested"] = True
+                target["status"] = "cancelled"
+                target["finished_at"] = time.time()
+                target["message"] = "已取消排队"
+                target["error"] = None
+                cancelled_queued = True
+            else:
+                target["cancel_requested"] = True
+                target["message"] = "正在中止并清理…"
+                proc = self._pm_procs.get(target["task_id"])
+            snapshot = self._task_snapshot(target)
+        if cancelled_queued:
+            self._save_task_history()
+        self._broadcast_task(snapshot)
+        self._broadcast_tasks()
+        if not cancelled_queued and proc is not None and proc.poll() is None:
             process.kill_pid(proc.pid)
-        return True, self.get_task(task_id)
+        if cancelled_queued:
+            self._broadcast_state()
+        return True, snapshot
+
+    def retry_task(self, task_id: str):
+        with self._lock:
+            task = self.tasks.get(str(task_id or "").strip())
+            if task is None:
+                return False, {"message": "任务不存在"}
+            if task.get("status") not in ("error", "interrupted"):
+                return False, {"message": "仅失败或已中断的任务可重试"}
+            mode = task["mode"]
+            package_id = task["package_id"]
+            package_name = task.get("package_name") or package_id
+        return self.start_task(mode, package_id, package_name=package_name)
 
     def _cleanup_aborted(self, task):
         mode = task.get("mode")
@@ -1477,7 +1889,15 @@ class LauncherService:
         except Exception:
             log.exception("中止后清理应用目录失败: %s", package_id)
         try:
-            shutil.rmtree(Path(tempfile.gettempdir()) / "EasyClassPackageManager", ignore_errors=True)
+            tmp_dir = Path(tempfile.gettempdir()) / "EasyClassPackageManager"
+            if tmp_dir.exists():
+                prefix = f"{package_id.lower()}-"
+                for item in tmp_dir.iterdir():
+                    if item.is_file() and item.name.lower().startswith(prefix):
+                        try:
+                            item.unlink(missing_ok=True)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -1555,7 +1975,7 @@ class LauncherService:
             return
 
         with self._lock:
-            self._pm_proc = proc
+            self._pm_procs[task["task_id"]] = proc
             cancel_now = bool(task.get("cancel_requested"))
         if cancel_now:
             process.kill_pid(proc.pid)
@@ -1596,7 +2016,7 @@ class LauncherService:
                 elif kind == "done":
                     final_status = "success"
                     message = {"uninstall": "卸载完成", "update": "更新完成"}.get(mode, "安装完成")
-                    self._update_task(task, status="success", percent=100, message=message, result=evt)
+                    self._update_task(task, status="success", percent=100, message=message)
                 elif kind == "error":
                     final_status = "error"
                     self._update_task(task, status="error", error=str(evt.get("message") or "操作失败"), message="操作失败")
@@ -1613,8 +2033,8 @@ class LauncherService:
                 self._update_task(task, status="error", error=str(exc), message="安装进程异常")
         finally:
             with self._lock:
-                if self._pm_proc is proc:
-                    self._pm_proc = None
+                if self._pm_procs.get(task["task_id"]) is proc:
+                    self._pm_procs.pop(task["task_id"], None)
 
         if task.get("cancel_requested") and final_status != "success":
             self._cleanup_aborted(task)
@@ -1722,11 +2142,11 @@ class LauncherService:
                 self._webview_session.stop()
         except Exception:
             pass
-        # 若安装任务仍在运行，先结束 PackageManager
+        # 若安装任务仍在运行，先结束所有 PackageManager 子进程
         try:
-            proc = self._pm_proc
-            if proc is not None and proc.poll() is None:
-                process.kill_pid(proc.pid)
+            for proc in list(self._pm_procs.values()):
+                if proc is not None and proc.poll() is None:
+                    process.kill_pid(proc.pid)
         except Exception:
             pass
         # 先结束已安装应用（如易点名），避免其在服务退出过程中自动重连并重新拉起服务
