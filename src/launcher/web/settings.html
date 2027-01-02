@@ -64,6 +64,15 @@ button{font-family:inherit;cursor:pointer}
 .switch.disabled{opacity:.45}
 .switch.disabled .slider{cursor:not-allowed}
 
+.number-input{width:84px;height:34px;padding:0 10px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-family:var(--font-mono);font-size:13px;text-align:center}
+.number-input:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent-line)}
+.setting-inline{display:flex;align-items:center;gap:10px;flex-shrink:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 16px;border-radius:var(--r-sm);border:1px solid transparent;font-size:13px;font-weight:500;transition:.15s;white-space:nowrap}
+.btn-primary{background:var(--accent);color:var(--accent-ink)}
+.btn-primary:hover{filter:brightness(1.06)}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn-sm{height:34px;padding:0 14px;font-size:12.5px}
+
 .toast-wrap{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:50}
 .toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--text);border-radius:var(--r);padding:10px 16px;font-size:12.5px;box-shadow:var(--shadow);animation:toast-in .25s var(--ease);max-width:360px}
 .toast.ok{border-color:rgba(70,177,123,.45)}
@@ -118,6 +127,17 @@ button{font-family:inherit;cursor:pointer}
         <input type="checkbox" id="autoUpdateSwitch" aria-label="自动更新组件" disabled>
         <span class="slider round"></span>
       </label>
+    </div>
+    <div class="setting-divider"></div>
+    <div class="setting-item">
+      <div class="setting-info">
+        <div class="setting-label">安装/更新同时任务数</div>
+        <div class="setting-desc">同时进行的安装与更新任务上限（1–10，默认 3）。卸载不占名额、不受此限制；调高后排队中的任务会立即补位，调低不会中断正在执行的任务。</div>
+      </div>
+      <div class="setting-inline">
+        <input class="number-input" type="number" id="concurrencyInput" min="1" max="10" step="1" value="3" aria-label="安装/更新同时任务数">
+        <button class="btn btn-primary btn-sm" id="concurrencySave" type="button">保存</button>
+      </div>
     </div>
   </section>
 </main>
@@ -187,6 +207,45 @@ button{font-family:inherit;cursor:pointer}
       if(r.ok && r.data) renderAuto(r.data);
       else toast((r.data && r.data.error) || '读取设置失败', 'err');
     } catch(e) { toast('读取设置失败', 'err'); }
+  }
+
+  let concurrencyBusy = false;
+  function renderConcurrency(limit){
+    if(limit != null) $('concurrencyInput').value = limit;
+    $('concurrencyInput').disabled = concurrencyBusy;
+    $('concurrencySave').disabled = concurrencyBusy;
+  }
+  async function loadConcurrency(){
+    try {
+      const r = await api('/api/launcher/settings/concurrency');
+      if(r.ok && r.data && r.data.limit != null) renderConcurrency(r.data.limit);
+    } catch(e) { /* ignore */ }
+  }
+  async function saveConcurrency(){
+    if(concurrencyBusy) return;
+    const raw = String($('concurrencyInput').value || '').trim();
+    const value = Number(raw);
+    if(!/^\d+$/.test(raw) || value < 1 || value > 10){
+      toast('请输入 1–10 之间的整数', 'err');
+      return;
+    }
+    concurrencyBusy = true; renderConcurrency();
+    try {
+      const r = await api('/api/launcher/settings/concurrency', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({limit: value})
+      });
+      concurrencyBusy = false; renderConcurrency();
+      if(r.ok && r.data && r.data.ok){
+        renderConcurrency(r.data.limit);
+        toast('已保存：安装/更新同时任务数 ' + r.data.limit, 'ok');
+      } else {
+        toast((r.data && r.data.error) || '保存失败', 'err');
+      }
+    } catch(e) {
+      concurrencyBusy = false; renderConcurrency();
+      toast('保存失败', 'err');
+    }
   }
 
   async function load(){
@@ -295,8 +354,10 @@ button{font-family:inherit;cursor:pointer}
   $('autostartSwitch').addEventListener('change', onMainToggle);
   $('adminAutostartSwitch').addEventListener('change', onAdminToggle);
   $('autoUpdateSwitch').addEventListener('change', onToggleAutoUpdate);
+  $('concurrencySave').addEventListener('click', saveConcurrency);
   load();
   loadAutoUpdate();
+  loadConcurrency();
   pollGuide();
   setInterval(pollGuide, 500);
 })();

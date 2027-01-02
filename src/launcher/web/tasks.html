@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>任务中心</title>
+<style>
+:root{
+  --bg:#0f1419; --surface:#161d24; --surface-2:#1c242d; --surface-3:#232e39;
+  --border:#29333e; --border-strong:#3b4854;
+  --text:#e7edf3; --text-muted:#93a1b0; --text-faint:#7e8b98;
+  --accent:#45f3ff; --accent-ink:#062329; --accent-tint:rgba(69,243,255,.10); --accent-line:rgba(69,243,255,.42);
+  --success:#46b17b; --success-tint:rgba(70,177,123,.12);
+  --warning:#d9a441; --warning-tint:rgba(217,164,65,.12);
+  --danger:#e5655f; --danger-tint:rgba(229,101,95,.10);
+  --r-sm:4px; --r:8px;
+  --shadow:0 16px 40px rgba(0,0,0,.5);
+  --ease:cubic-bezier(.16,1,.3,1);
+  --font-ui:'Noto Sans SC',-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --font-mono:'SFMono-Regular',Consolas,monospace;
+}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html,body{min-height:100%}
+body{font-family:var(--font-ui);font-size:14px;line-height:1.6;color:var(--text);background:var(--bg);overflow-x:hidden}
+::selection{background:rgba(69,243,255,.28);color:#fff}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{font-family:inherit;cursor:pointer}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:4px}
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 28px;background:rgba(22,29,36,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand-mark{width:36px;height:36px;border-radius:var(--r);background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;flex-shrink:0;overflow:hidden}
+.brand-mark img{width:100%;height:100%;object-fit:cover;display:block}
+.brand-title{font-size:17px;font-weight:600;letter-spacing:.2px;line-height:1.3}
+.top-right{display:flex;align-items:center;gap:10px;flex-shrink:0}
+.main{max-width:980px;margin:0 auto;padding:26px 28px 48px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:16px}
+.page-title{font-size:20px;font-weight:600;letter-spacing:.2px}
+.page-sub{font-size:12.5px;color:var(--text-muted);margin-top:3px}
+.section-count{font-size:11.5px;color:var(--text-faint);font-family:var(--font-mono);text-align:right;line-height:1.8}
+.list{display:flex;flex-direction:column;gap:12px}
+.task-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:16px 18px;display:flex;flex-direction:column;gap:10px;transition:border-color .2s}
+.task-card:hover{border-color:var(--border-strong)}
+.task-top{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}
+.task-title-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.task-name{font-size:15px;font-weight:600;line-height:1.4}
+.pill{font-size:11px;font-family:var(--font-mono);color:var(--text-muted);background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-sm);padding:1px 7px}
+.mode-pill.install{color:var(--accent);background:var(--accent-tint);border-color:var(--accent-line)}
+.mode-pill.update{color:#8fb8ff;background:rgba(143,184,255,.10);border-color:rgba(143,184,255,.35)}
+.mode-pill.uninstall{color:var(--warning);background:var(--warning-tint);border-color:rgba(217,164,65,.35)}
+.status-badge{display:inline-flex;align-items:center;font-size:11px;padding:1px 8px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--surface-2);color:var(--text-muted);white-space:nowrap}
+.status-badge.running{background:var(--accent-tint);color:var(--accent);border-color:var(--accent-line)}
+.status-badge.queued{background:var(--warning-tint);color:var(--warning);border-color:rgba(217,164,65,.35)}
+.status-badge.success{background:var(--success-tint);color:var(--success);border-color:rgba(70,177,123,.35)}
+.status-badge.error{background:var(--danger-tint);color:var(--danger);border-color:rgba(229,101,95,.35)}
+.task-meta{font-size:12px;color:var(--text-faint);margin-top:2px;word-break:break-all}
+.task-msg{font-size:12.5px;color:var(--text-muted);word-break:break-word}
+.task-msg.error{color:var(--danger)}
+.progress-track{height:5px;border-radius:3px;background:var(--surface-3);overflow:hidden}
+.progress-fill{height:100%;width:0;border-radius:3px;background:var(--accent);transition:width .2s linear}
+.task-foot{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.task-times{font-size:11.5px;color:var(--text-faint);font-family:var(--font-mono)}
+.task-actions{display:flex;gap:8px;flex-shrink:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 16px;border-radius:var(--r-sm);border:1px solid transparent;font-size:13px;font-weight:500;transition:.15s;white-space:nowrap}
+.btn-primary{background:var(--accent);color:var(--accent-ink)}
+.btn-primary:hover{filter:brightness(1.06)}
+.btn-ghost{background:var(--surface-2);border-color:var(--border);color:var(--text)}
+.btn-ghost:hover{border-color:var(--border-strong);background:var(--surface-3)}
+.btn-danger{background:var(--danger-tint);border-color:rgba(229,101,95,.3);color:var(--danger)}
+.btn-danger:hover{background:rgba(229,101,95,.18)}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn-sm{height:30px;padding:0 12px;font-size:12.5px}
+.spinner{width:13px;height:13px;border:2px solid rgba(6,35,41,.25);border-top-color:var(--accent-ink);border-radius:50%;animation:spin .7s linear infinite;display:none}
+.btn.loading .spinner{display:inline-block}
+.btn-ghost .spinner,.btn-danger .spinner{border-color:rgba(231,237,243,.22);border-top-color:var(--text)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.empty{padding:44px 20px;text-align:center;color:var(--text-muted);border:1px dashed var(--border);border-radius:var(--r);font-size:13px}
+.empty small{display:block;margin-top:6px;color:var(--text-faint);font-size:12px}
+.toast-wrap{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:50}
+.toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--text);border-radius:var(--r);padding:10px 16px;font-size:12.5px;box-shadow:var(--shadow);animation:toast-in .25s var(--ease);max-width:360px}
+.toast.ok{border-color:rgba(70,177,123,.45)}
+.toast.err{border-color:rgba(229,101,95,.5)}
+@keyframes toast-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark"><img src="/logo.png" alt="" onerror="this.parentNode.textContent='易'"></div>
+    <div class="brand-title">任务中心</div>
+  </div>
+  <div class="top-right">
+    <button class="btn btn-ghost btn-sm" id="refreshBtn"><span class="spinner"></span><span class="btn-label">刷新</span></button>
+  </div>
+</header>
+
+<main class="main">
+  <div class="page-head">
+    <div>
+      <div class="page-title">任务列表</div>
+      <div class="page-sub">集中查看安装、更新、卸载任务；可中止运行中的任务、取消排队或重试失败项</div>
+    </div>
+    <div class="section-count" id="summary">-</div>
+  </div>
+  <div class="list" id="taskList">
+    <div class="empty">正在加载任务…</div>
+  </div>
+</main>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+(function(){
+  const $ = (id) => document.getElementById(id);
+  let tasks = [];
+  let concurrency = 3;
+  let busy = new Set();
+  let ws = null;
+  let wsRetryTimer = null;
+
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  async function api(path, opts){
+    try {
+      const r = await fetch(path, opts || {});
+      let data = null;
+      try { data = await r.json(); } catch(e) { data = null; }
+      return { ok: r.ok, data };
+    } catch(e) { return { ok: false, data: null }; }
+  }
+
+  function toast(msg, kind){
+    const wrap = $('toastWrap');
+    const el = document.createElement('div');
+    el.className = 'toast' + (kind ? ' ' + kind : '');
+    el.textContent = msg;
+    wrap.appendChild(el);
+    setTimeout(() => { try { el.remove(); } catch(e) {} }, 3200);
+  }
+
+  function fmtTime(ts){
+    if(!ts) return '';
+    const d = new Date(ts * 1000);
+    const p = (n) => String(n).padStart(2, '0');
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  const STATUS_TEXT = { queued:'排队中', running:'进行中', success:'已完成', error:'失败', cancelled:'已取消', interrupted:'已中断' };
+  const MODE_TEXT = { install:'安装', update:'更新', uninstall:'卸载' };
+
+  function badgeHtml(t){
+    const s = t.status || 'queued';
+    const cls = s === 'interrupted' ? 'error' : (STATUS_TEXT[s] ? s : '');
+    let label = STATUS_TEXT[s] || s;
+    if(s === 'running') label = '进行中 ' + (t.percent != null ? t.percent : 0) + '%';
+    return '<span class="status-badge ' + cls + '">' + esc(label) + '</span>';
+  }
+
+  function taskCard(t){
+    const mode = t.mode || 'install';
+    const name = t.package_name || t.package_id || '';
+    const times = [
+      t.queued_at ? '提交 ' + fmtTime(t.queued_at) : '',
+      t.started_at ? '开始 ' + fmtTime(t.started_at) : '',
+      t.finished_at ? '结束 ' + fmtTime(t.finished_at) : ''
+    ].filter(Boolean).join(' · ');
+    let msg = '';
+    if(t.error) msg = '<div class="task-msg error">' + esc(t.error) + '</div>';
+    else if(t.message) msg = '<div class="task-msg">' + esc(t.message) + '</div>';
+    const pct = Math.max(0, Math.min(100, t.percent || 0));
+    const progress = t.status === 'running'
+      ? '<div class="progress-track"><div class="progress-fill" style="width:' + pct + '%"></div></div>'
+      : '';
+    const idAttr = esc(t.task_id);
+    let actions = '';
+    if(t.status === 'running'){
+      actions = '<button class="btn btn-danger btn-sm" data-act="cancel" data-id="' + idAttr + '">中止</button>';
+    } else if(t.status === 'queued'){
+      actions = '<button class="btn btn-ghost btn-sm" data-act="cancel" data-id="' + idAttr + '">取消排队</button>';
+    } else if(t.status === 'error' || t.status === 'interrupted'){
+      actions = '<button class="btn btn-primary btn-sm" data-act="retry" data-id="' + idAttr + '">重试</button>';
+    }
+    return '<div class="task-card">'
+      + '<div class="task-top">'
+      +   '<div style="min-width:0">'
+      +     '<div class="task-title-line"><span class="task-name">' + esc(name) + '</span>'
+      +       '<span class="pill mode-pill ' + esc(mode) + '">' + esc(MODE_TEXT[mode] || mode) + '</span>'
+      +       badgeHtml(t) + '</div>'
+      +     '<div class="task-meta">' + esc(t.package_id || '') + '</div>'
+      +   '</div>'
+      +   '<div class="task-actions">' + actions + '</div>'
+      + '</div>'
+      + msg + progress
+      + '<div class="task-foot"><div class="task-times">' + esc(times) + '</div></div>'
+      + '</div>';
+  }
+
+  function render(){
+    const list = Array.isArray(tasks) ? tasks.slice() : [];
+    list.sort((a, b) => (b.queued_at || 0) - (a.queued_at || 0));
+    const active = list.filter(t => t.status === 'running' || t.status === 'queued').length;
+    $('summary').textContent = '并发上限 ' + concurrency + ' · 进行/排队 ' + active + ' · 共 ' + list.length + ' 条';
+    const wrap = $('taskList');
+    if(!list.length){
+      wrap.innerHTML = '<div class="empty">暂无任务<small>在应用列表或安装组件中发起安装、更新、卸载后会显示在这里</small></div>';
+      return;
+    }
+    wrap.innerHTML = list.map(taskCard).join('');
+  }
+
+  async function load(){
+    const r = await api('/api/launcher/tasks');
+    if(r.ok && r.data && r.data.ok){
+      tasks = Array.isArray(r.data.tasks) ? r.data.tasks : [];
+      if(r.data.concurrency != null) concurrency = r.data.concurrency;
+      render();
+    }
+  }
+
+  $('taskList').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-act]');
+    if(!btn) return;
+    const act = btn.dataset.act;
+    const id = btn.dataset.id;
+    if(!act || !id || busy.has(id)) return;
+    busy.add(id);
+    btn.disabled = true;
+    try {
+      const url = act === 'retry' ? '/api/launcher/retry' : '/api/launcher/cancel';
+      const r = await api(url, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({task_id: id})
+      });
+      if(!(r.ok && r.data && r.data.ok)){
+        toast((r.data && r.data.error) || '操作失败', 'err');
+      } else if(act === 'retry'){
+        toast('已重新提交任务', 'ok');
+      } else {
+        toast('已请求中止', 'ok');
+      }
+    } catch(e) {
+      toast('操作失败', 'err');
+    } finally {
+      busy.delete(id);
+      btn.disabled = false;
+      load();
+    }
+  });
+
+  function upsertTask(latest){
+    if(!latest || !latest.task_id) return;
+    const idx = tasks.findIndex(t => t.task_id === latest.task_id);
+    if(idx >= 0) tasks[idx] = Object.assign({}, tasks[idx], latest);
+    else tasks.push(latest);
+  }
+
+  function scheduleReconnect(){
+    if(wsRetryTimer) return;
+    wsRetryTimer = setTimeout(() => { wsRetryTimer = null; connectWs(); }, 2000);
+  }
+
+  function connectWs(){
+    if(ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    try {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(proto + '//' + location.host + '/ws');
+    } catch(e) { scheduleReconnect(); return; }
+    ws.onmessage = (ev) => {
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch(e) { return; }
+      if(!msg || !msg.event) return;
+      const data = msg.data || {};
+      if(msg.event === 'tasks' || msg.event === 'state'){
+        if(Array.isArray(data.tasks)) tasks = data.tasks.slice();
+        if(data.concurrency != null) concurrency = data.concurrency;
+        render();
+      } else if(msg.event === 'task'){
+        upsertTask(data);
+        render();
+      }
+    };
+    ws.onclose = () => { ws = null; scheduleReconnect(); };
+    ws.onerror = () => {};
+  }
+
+  $('refreshBtn').addEventListener('click', async () => {
+    const btn = $('refreshBtn');
+    if(btn.classList.contains('loading')) return;
+    btn.classList.add('loading');
+    await load();
+    setTimeout(() => btn.classList.remove('loading'), 300);
+  });
+
+  load().then(connectWs);
+})();
+</script>
+</body>
+</html>
