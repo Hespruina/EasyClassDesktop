@@ -19,6 +19,8 @@
 #   - 每个文件最多尝试 8 次，指数退避封顶 60s 并附加 0-2s 抖动；整文件重传，不做 Range 续传
 #   - 仅对 000/408/423/425/429/5xx 重试；401/403/404 等显式 4xx 立即失败（首次失败输出响应头与响应体前 400 字符便于定位）
 #   - PUT 接受 200/201/204，成功后 HEAD 校验 Content-Length 与本地字节数一致，不一致重传
+#   - 所有请求强制 HTTP/1.1（curl --http1.1），规避大文件 PUT 在 HTTP/2 下被服务端/中间设备
+#     异常断流（curl: (92) HTTP/2 stream was not closed cleanly: PROTOCOL_ERROR）
 #   - 单文件最终失败不中断其余文件，末尾汇总失败清单并 exit 1
 #   - 凭据仅从环境变量读取，不经由 echo/set -x 输出
 set -uo pipefail
@@ -98,7 +100,7 @@ dump_response() {
 verify_remote_size() {
   local url="$1" user="$2" pass="$3" expected="$4"
   local resp head_code remote_size
-  resp="$(curl -sS -I --connect-timeout "$CONNECT_TIMEOUT" --max-time 120 \
+  resp="$(curl -sS -I --http1.1 --connect-timeout "$CONNECT_TIMEOUT" --max-time 120 \
     -A "$USER_AGENT" -u "${user}:${pass}" "$url")" || true
   head_code="$(printf '%s\n' "$resp" | tr -d '\r' | awk '/^HTTP\// { code = $2 } END { print code }')"
   remote_size="$(printf '%s\n' "$resp" | tr -d '\r' \
@@ -120,7 +122,7 @@ upload_file() {
   while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
     : > "$hdr"; : > "$body"
     code="$(curl -sS -o "$body" -D "$hdr" -w '%{http_code}' \
-      --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+      --http1.1 --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
       -A "$USER_AGENT" -H 'Expect:' -u "${user}:${pass}" -T "$file" "$url")" || true
     [ -n "$code" ] || code="000"
     case "$code" in
@@ -164,7 +166,7 @@ ensure_collection() {
   while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
     : > "$hdr"; : > "$body"
     code="$(curl -sS -o "$body" -D "$hdr" -w '%{http_code}' \
-      --connect-timeout "$CONNECT_TIMEOUT" --max-time 120 \
+      --http1.1 --connect-timeout "$CONNECT_TIMEOUT" --max-time 120 \
       -A "$USER_AGENT" -H 'Expect:' -u "${user}:${pass}" -X MKCOL "$url")" || true
     [ -n "$code" ] || code="000"
     case "$code" in
