@@ -15,10 +15,17 @@ from pathlib import Path
 from easyclass_sdk import paths, winactions
 
 from . import action_defs
+from . import layout as layout_mod
 
 log = logging.getLogger("widgets_service.flodot.config")
 
-SCHEMA = 1
+SCHEMA = 2
+# 默认菜单圆角：旧版 15px / 默认菜单短边 80px = 18.75%
+DEFAULT_MENU_RADIUS = 15.0 / 80.0
+DEFAULT_BUTTON_W = 180.0 / 1920.0
+DEFAULT_BUTTON_H = 40.0 / 1080.0
+DEFAULT_CUSTOM_W = 180.0 / 1920.0
+DEFAULT_CUSTOM_H = 80.0 / 1080.0
 
 _HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _TEXT_TYPES = ("name", "text", "random_prefix")
@@ -117,9 +124,24 @@ def default_config() -> dict:
                 },
             },
         },
-        "menu": {"width": 180, "height": 80, "rows": 2, "cols": 1, "buttons": []},
+        "menu": default_menu(),
         "fonts": [],
         "reveal_templates": [default_template()],
+    }
+
+
+def default_menu() -> dict:
+    """简易模式（默认）的菜单配置；custom 块在首次切到完全自定义时生成。"""
+    return {
+        "mode": "simple",
+        "radius": DEFAULT_MENU_RADIUS,
+        "simple": {
+            "rows": 2,
+            "cols": 1,
+            "button_width": DEFAULT_BUTTON_W,
+            "button_height": DEFAULT_BUTTON_H,
+        },
+        "buttons": [],
     }
 
 
@@ -182,6 +204,13 @@ def merge_button_defaults(item) -> dict:
         for key, value in action_defs.default_system_params(system_id).items():
             params.setdefault(key, value)
     icon = _dict(item.get("icon"))
+    rect = item.get("rect")
+    if isinstance(rect, dict):
+        rect_out = dict(rect)
+    elif rect is None:
+        rect_out = None
+    else:
+        rect_out = rect  # 保留原始值，交给校验报错
     return {
         "id": item.get("id", ""),
         "action": {
@@ -194,6 +223,7 @@ def merge_button_defaults(item) -> dict:
         },
         "label": item.get("label", ""),
         "icon": {"mode": icon.get("mode", "auto"), "asset": icon.get("asset", None)},
+        "rect": rect_out,
     }
 
 
@@ -269,6 +299,21 @@ def merge_config_defaults(draft) -> dict:
     raw_buttons = menu.get("buttons")
     if not isinstance(raw_buttons, list):
         raw_buttons = []
+    simple_raw = _dict(menu.get("simple"))
+    simple = {
+        "rows": simple_raw.get("rows", 2),
+        "cols": simple_raw.get("cols", 1),
+        "button_width": simple_raw.get("button_width", DEFAULT_BUTTON_W),
+        "button_height": simple_raw.get("button_height", DEFAULT_BUTTON_H),
+    }
+    custom_raw = menu.get("custom")
+    if isinstance(custom_raw, dict):
+        custom = {
+            "width": custom_raw.get("width", DEFAULT_CUSTOM_W),
+            "height": custom_raw.get("height", DEFAULT_CUSTOM_H),
+        }
+    else:
+        custom = custom_raw  # None 或非法值原样保留
 
     raw_fonts = draft.get("fonts")
     if not isinstance(raw_fonts, list):
@@ -315,10 +360,10 @@ def merge_config_defaults(draft) -> dict:
             },
         },
         "menu": {
-            "width": menu.get("width", 180),
-            "height": menu.get("height", 80),
-            "rows": menu.get("rows", 2),
-            "cols": menu.get("cols", 1),
+            "mode": menu.get("mode", "simple"),
+            "radius": menu.get("radius", DEFAULT_MENU_RADIUS),
+            "simple": simple,
+            "custom": custom,
             "buttons": [merge_button_defaults(b) for b in raw_buttons],
         },
         "fonts": fonts,
@@ -524,8 +569,13 @@ def _validate_system_action(action: dict, sp: str, err) -> None:
         _validate_elevate_fields(params, f"{sp}.params", err)
 
 
-def validate_config(cfg: dict) -> list:
-    """校验补齐默认值后的完整配置，返回 [{path, message}]。"""
+def validate_config(cfg: dict, screen_size=None, check_fit=True) -> list:
+    """校验补齐默认值后的完整配置，返回 [{path, message}]。
+
+    screen_size：可选 (可用宽, 可用高)（球所在屏幕的逻辑像素），传入时额外校验
+    当前模式窗口（或简易模式派生菜单）不超过该屏可用区的 90%。
+    check_fit：是否校验按钮内容适配下限（加载旧配置时放宽，仅保存时强制）。
+    """
     errors = []
 
     def err(path: str, message: str):
@@ -567,16 +617,41 @@ def validate_config(cfg: dict) -> list:
             err(f"{sp}.scale", "缩放比例必须为 0.1–5.0")
 
     menu = _dict(cfg.get("menu"))
-    mw = menu.get("width")
-    if not (_is_int_like(mw) and 120 <= float(mw) <= 480):
-        err("menu.width", "菜单宽度必须为 120–480 的整数")
-    mh = menu.get("height")
-    if not (_is_int_like(mh) and 48 <= float(mh) <= 480):
-        err("menu.height", "菜单高度必须为 48–480 的整数")
+    mode = menu.get("mode")
+    if mode not in ("simple", "custom"):
+        err("menu.mode", "编排模式必须为 simple 或 custom")
+    radius = menu.get("radius")
+    if not (_is_number(radius) and 0 <= float(radius) <= 0.5):
+        err("menu.radius", "圆角需为 0–50% 的数值（占窗口短边比例）")
+    simple = menu.get("simple")
+    simple_ok = isinstance(simple, dict)
+    if not simple_ok:
+        err("menu.simple", "缺少简易模式配置")
+        simple = {}
     for key, label in (("rows", "行数"), ("cols", "列数")):
-        v = menu.get(key)
+        v = simple.get(key)
         if not (_is_int_like(v) and 1 <= float(v) <= 5):
-            err(f"menu.{key}", f"{label}必须为 1–5 的整数")
+            err(f"menu.simple.{key}", f"{label}必须为 1–5 的整数")
+            simple_ok = False
+    for key, label in (("button_width", "标准按钮宽度"), ("button_height", "标准按钮高度")):
+        v = simple.get(key)
+        if not (_is_number(v) and float(v) > 0):
+            err(f"menu.simple.{key}", f"{label}必须为大于 0 的比例值")
+            simple_ok = False
+    custom = menu.get("custom")
+    custom_ok = False
+    if custom is None:
+        if mode == "custom":
+            err("menu.custom", "完全自定义模式缺少窗口尺寸配置")
+    elif not isinstance(custom, dict):
+        err("menu.custom", "自定义窗口配置格式无效")
+    else:
+        custom_ok = True
+        for key, label in (("width", "窗口宽度"), ("height", "窗口高度")):
+            v = custom.get(key)
+            if not (_is_number(v) and float(v) > 0):
+                err(f"menu.custom.{key}", f"{label}必须为大于 0 的比例值")
+                custom_ok = False
 
     templates = cfg.get("reveal_templates")
     if not isinstance(templates, list):
@@ -605,6 +680,7 @@ def validate_config(cfg: dict) -> list:
     if len(buttons) > 25:
         err("menu.buttons", "按钮数量不能超过 25 个")
     seen_button_ids = set()
+    placed_rects = []
     for i, b in enumerate(buttons):
         p = f"menu.buttons[{i}]"
         b = _dict(b)
@@ -642,12 +718,92 @@ def validate_config(cfg: dict) -> list:
         if not isinstance(label, str) or not (1 <= len(label.replace("\x00", "").strip()) <= 20):
             err(f"{p}.label", "按钮文字长度需为 1–20 个字符")
         icon = _dict(b.get("icon"))
-        mode = icon.get("mode")
-        if mode not in ("auto", "custom"):
+        icon_mode = icon.get("mode")
+        if icon_mode not in ("auto", "custom"):
             err(f"{p}.icon.mode", "图标模式必须为 auto 或 custom")
-        elif mode == "custom":
+        elif icon_mode == "custom":
             if not asset_exists(icon.get("asset")):
                 err(f"{p}.icon.asset", "自定义图标文件不存在")
+        rect = b.get("rect")
+        if rect is not None:
+            rp = f"{p}.rect"
+            if not isinstance(rect, dict):
+                err(rp, "触发区格式无效")
+            else:
+                vals = []
+                rect_ok = True
+                for key, label in (("x", "X"), ("y", "Y"), ("w", "宽度"), ("h", "高度")):
+                    v = rect.get(key)
+                    if not _is_number(v):
+                        err(f"{rp}.{key}", f"触发区{label}必须为数值")
+                        rect_ok = False
+                    else:
+                        vals.append(float(v))
+                if rect_ok:
+                    x, y, w, h = vals
+                    if w <= 0 or h <= 0:
+                        err(rp, "触发区宽高必须大于 0")
+                    elif x < -1e-6 or y < -1e-6 or x + w > 1 + 1e-6 or y + h > 1 + 1e-6:
+                        err(rp, "触发区必须完整位于窗口内（坐标与宽高均为相对窗口的 0–1 比例）")
+                    else:
+                        placed_rects.append((i, str(b.get("label") or "").strip(), (x, y, w, h)))
+
+    for a in range(len(placed_rects)):
+        ia, la, ra = placed_rects[a]
+        for bidx in range(a + 1, len(placed_rects)):
+            ib, lb, rb = placed_rects[bidx]
+            if layout_mod.rects_overlap(ra, rb):
+                name_a = la or f"第 {ia + 1} 个按钮"
+                name_b = lb or f"第 {ib + 1} 个按钮"
+                err(f"menu.buttons[{ib}].rect", f"触发区与按钮「{name_a}」重叠，不同按钮不可交叉")
+                err(f"menu.buttons[{ia}].rect", f"触发区与按钮「{name_b}」重叠，不同按钮不可交叉")
+
+    # 窗口 / 派生菜单不得超当前屏可用区 90%
+    if screen_size is not None:
+        try:
+            avail_w, avail_h = float(screen_size[0]), float(screen_size[1])
+        except Exception:
+            avail_w = avail_h = 0.0
+        if avail_w > 0 and avail_h > 0:
+            s = layout_mod.screen_scale(avail_w, avail_h)
+            if mode == "custom" and custom_ok:
+                base = layout_mod.custom_base_size(custom)
+                if base["width"] * s > layout_mod.RUNTIME_MAX_FRACTION * avail_w + 1e-6:
+                    err("menu.custom.width", "按当前屏幕换算后窗口宽度超过屏幕可用区宽度的 90%")
+                if base["height"] * s > layout_mod.RUNTIME_MAX_FRACTION * avail_h + 1e-6:
+                    err("menu.custom.height", "按当前屏幕换算后窗口高度超过屏幕可用区高度的 90%")
+            if mode == "simple" and simple_ok:
+                base = layout_mod.simple_base_size(simple)
+                if base["width"] * s > layout_mod.RUNTIME_MAX_FRACTION * avail_w + 1e-6:
+                    err("menu.simple.button_width", "按钮宽度 × 列数 按当前屏幕换算后超过屏幕可用区宽度的 90%")
+                if base["height"] * s > layout_mod.RUNTIME_MAX_FRACTION * avail_h + 1e-6:
+                    err("menu.simple.button_height", "按钮高度 × 行数 按当前屏幕换算后超过屏幕可用区高度的 90%")
+
+    # 图标 + 文字内容适配（字号可缩到基准 2/3，仍放不下即非法）
+    fit_menu = {"mode": mode, "simple": simple, "custom": custom, "buttons": buttons}
+    try:
+        if check_fit and ((mode == "simple" and simple_ok) or (mode == "custom" and custom_ok)):
+            fit_items = layout_mod.fit_for_menu(fit_menu, mode)
+        else:
+            fit_items = []
+    except Exception:
+        fit_items = []
+    for item in fit_items:
+        res = layout_mod.fit_button(item["w"], item["h"], item["label"], item["has_icon"])
+        if res.get("fits"):
+            continue
+        i = item["index"]
+        name = item["label"] or f"第 {i + 1} 个按钮"
+        if mode == "simple":
+            err(
+                f"menu.buttons[{i}].label",
+                f"当前标准按钮尺寸放不下按钮「{name}」的图标与文字（字号已缩到下限），请缩短标签或放大按钮",
+            )
+        else:
+            err(
+                f"menu.buttons[{i}].rect",
+                f"触发区尺寸放不下按钮「{name}」的图标与文字（字号已缩到下限），请放大触发区或缩短标签",
+            )
 
     fonts = cfg.get("fonts")
     if not isinstance(fonts, list):
@@ -762,7 +918,7 @@ def clean_button(b: dict) -> dict:
     mode = _clean_str(icon.get("mode"), "auto").strip() or "auto"
     atype = _clean_str(action.get("type"), "none").strip() or "none"
     system_id = _clean_str(action.get("system_id")).strip()
-    return {
+    out = {
         "id": _clean_str(b.get("id")).strip(),
         "action": {
             "type": atype,
@@ -778,6 +934,15 @@ def clean_button(b: dict) -> dict:
             "asset": _clean_asset(icon.get("asset")) if mode == "custom" else None,
         },
     }
+    rect = b.get("rect")
+    if isinstance(rect, dict):
+        out["rect"] = {
+            "x": _num(rect.get("x"), 0),
+            "y": _num(rect.get("y"), 0),
+            "w": _num(rect.get("w"), 0),
+            "h": _num(rect.get("h"), 0),
+        }
+    return out
 
 
 def clean_element(e: dict) -> dict:
@@ -847,6 +1012,27 @@ def clean_config(cfg: dict) -> dict:
     states = _dict(image.get("states"))
     menu = _dict(cfg.get("menu"))
     snap_side = ball.get("snap_side")
+    mode = _clean_str(menu.get("mode"), "simple").strip() or "simple"
+    if mode not in ("simple", "custom"):
+        mode = "simple"
+    simple_raw = _dict(menu.get("simple"))
+    custom_raw = menu.get("custom")
+    cleaned_menu = {
+        "mode": mode,
+        "radius": _num(menu.get("radius"), DEFAULT_MENU_RADIUS),
+        "simple": {
+            "rows": _as_int(simple_raw.get("rows"), 2),
+            "cols": _as_int(simple_raw.get("cols"), 1),
+            "button_width": _num(simple_raw.get("button_width"), DEFAULT_BUTTON_W),
+            "button_height": _num(simple_raw.get("button_height"), DEFAULT_BUTTON_H),
+        },
+        "buttons": [clean_button(b) for b in (menu.get("buttons") or [])],
+    }
+    if isinstance(custom_raw, dict):
+        cleaned_menu["custom"] = {
+            "width": _num(custom_raw.get("width"), DEFAULT_CUSTOM_W),
+            "height": _num(custom_raw.get("height"), DEFAULT_CUSTOM_H),
+        }
     return {
         "schema": SCHEMA,
         "enabled": bool(cfg.get("enabled", True)),
@@ -873,13 +1059,7 @@ def clean_config(cfg: dict) -> dict:
                 },
             },
         },
-        "menu": {
-            "width": _as_int(menu.get("width"), 180),
-            "height": _as_int(menu.get("height"), 80),
-            "rows": _as_int(menu.get("rows"), 2),
-            "cols": _as_int(menu.get("cols"), 1),
-            "buttons": [clean_button(b) for b in (menu.get("buttons") or [])],
-        },
+        "menu": cleaned_menu,
         "fonts": [
             {"asset": _clean_asset(_dict(f).get("asset")), "name": _clean_str(_dict(f).get("name"))}
             for f in (cfg.get("fonts") or [])
@@ -900,32 +1080,111 @@ def _backup_corrupt(path: Path) -> None:
         log.warning("备份损坏的 FloDot 配置失败: %s", exc)
 
 
-def load_config() -> tuple:
-    """读取配置，返回 (config, needs_init)。
+def _is_legacy_menu(data: dict) -> bool:
+    """是否为 schema 1 的等分网格菜单（menu 里是像素宽高 + rows/cols，无 mode/simple）。"""
+    menu = data.get("menu")
+    if not isinstance(menu, dict):
+        return False
+    if "mode" in menu or "simple" in menu or "custom" in menu:
+        return False
+    return any(k in menu for k in ("width", "height", "rows", "cols"))
+
+
+def migrate_legacy_menu(data: dict, avail_w: float, avail_h: float) -> dict:
+    """把旧版像素菜单折算为基准画布比例（按迁移时球所在屏的统一缩放系数）。
+
+    返回迁移后的新配置副本：转换后在当前屏上的像素尺寸与原配置一致；
+    圆角按旧版固定 15px / 旧菜单短边换算为窗口短边比例。
+    """
+    data = copy.deepcopy(_dict(data))
+    menu = _dict(data.get("menu"))
+    s = layout_mod.screen_scale(avail_w, avail_h)
+    if s <= 0:
+        s = 1.0
+    mw_px = max(1.0, _num(menu.get("width"), 180.0))
+    mh_px = max(1.0, _num(menu.get("height"), 80.0))
+    rows = _as_int(menu.get("rows"), 2)
+    cols = _as_int(menu.get("cols"), 1)
+    rows = rows if rows >= 1 else 1
+    cols = cols if cols >= 1 else 1
+    w_frac = (mw_px / s) / layout_mod.BASE_W
+    h_frac = (mh_px / s) / layout_mod.BASE_H
+    radius = min(0.5, max(0.0, 15.0 / max(1.0, min(mw_px, mh_px))))
+    buttons = menu.get("buttons")
+    if not isinstance(buttons, list):
+        buttons = []
+    data["menu"] = {
+        "mode": "simple",
+        "radius": radius,
+        "simple": {
+            "rows": rows,
+            "cols": cols,
+            "button_width": w_frac / cols,
+            "button_height": h_frac / rows,
+        },
+        "buttons": copy.deepcopy(buttons),
+    }
+    data["schema"] = SCHEMA
+    return data
+
+
+def load_config(screen_provider=None) -> tuple:
+    """读取配置，返回 (config, needs_init, migrated)。
 
     needs_init 为 True 表示配置文件不存在或损坏回退为默认配置，
     控制器应计算首启默认位置并立即持久化。
+    migrated 为 True 表示旧版像素菜单已折算为比例配置，控制器应立即回写。
+    screen_provider(ball) -> (可用宽, 可用高) 用于旧配置迁移时分母（球所在屏）。
     """
     path = config_path()
     if not path.exists():
-        return default_config(), True
+        return default_config(), True, False
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         log.warning("读取 FloDot 配置失败: %s", exc)
         _backup_corrupt(path)
-        return default_config(), True
+        return default_config(), True, False
     if not isinstance(data, dict):
         log.warning("FloDot 配置格式无效（非 JSON 对象）")
         _backup_corrupt(path)
-        return default_config(), True
+        return default_config(), True, False
+    migrated = False
+    if _is_legacy_menu(data):
+        avail = None
+        if screen_provider is not None:
+            try:
+                avail = screen_provider(_dict(data.get("ball")))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("迁移 FloDot 配置时获取屏幕信息失败: %s", exc)
+        try:
+            aw, ah = (float(avail[0]), float(avail[1])) if avail else (layout_mod.BASE_W, layout_mod.BASE_H)
+        except Exception:
+            aw, ah = layout_mod.BASE_W, layout_mod.BASE_H
+        if aw <= 0 or ah <= 0:
+            aw, ah = layout_mod.BASE_W, layout_mod.BASE_H
+        data = migrate_legacy_menu(data, aw, ah)
+        migrated = True
+        log.info(
+            "已将旧版 FloDot 像素菜单配置迁移为比例配置（参考屏 %sx%s，缩放 %.4f）",
+            aw, ah, layout_mod.screen_scale(aw, ah),
+        )
     merged = merge_config_defaults(data)
-    errors = validate_config(merged)
+    # 加载时不因内容适配下限拒绝旧配置/手改配置（运行时按最小字号裁剪兜底），保存时强制校验
+    errors = validate_config(merged, check_fit=False)
     if errors:
         log.warning("FloDot 配置校验未通过，回退默认配置: %s", errors[:3])
         _backup_corrupt(path)
-        return default_config(), True
-    return clean_config(merged), False
+        return default_config(), True, False
+    if migrated:
+        try:
+            backup = path.with_name(path.name + ".v1.bak")
+            if not backup.exists():
+                shutil.copyfile(path, backup)
+                log.info("已将旧版 FloDot 配置备份到 %s", backup)
+        except Exception as exc:
+            log.warning("备份旧版 FloDot 配置失败: %s", exc)
+    return clean_config(merged), False, migrated
 
 
 def save_config(cfg: dict) -> None:

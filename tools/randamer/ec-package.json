@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "Randamer",
   "name": "易点名",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "免费好用的课堂随机点名工具，支持本地名单、云名单、分组抽选与手机端远程控制。",
   "publisher": "EasyClass",
   "entry": "Randamer.exe",

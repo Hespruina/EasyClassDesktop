@@ -36,7 +36,7 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 - **本地数据核**：由 EasyClassDesktop 自行实现的独立本地数据服务（不依赖云端 EasyCore 业务代码），以单个 SQLite 文件存储，提供本地名单 / 计票 / 任务 / 积分 / 座位表 / 小组包 / 易字数 ONNX 识别与历史，无需登录、离线可用。
 - **云端主备自动切换**：主地址（阿里云）连接失败、超时、返回网关异常或明显慢于备用地址时自动切换备用地址（Cloudflare），冷却后自动探测切回；支持并发对冲请求（hedged request）。
 - **原生桌面能力**：系统托盘（应用快捷入口、FloDot 子菜单、退出）、Windows 通知、文件 / 文件夹选择对话框、悬浮窗；工具页面通过能力桥按需申请 `notify` / `fileDialog` / `account` / `window` / `localLists` 能力。
-- **易点 FloDot**：可自定义的常驻悬浮球，支持拖拽、左右贴边半隐藏、多屏跟随、内部图案颜色自定义（默认白色，适配浅色背景图）、展开菜单网格、按钮快捷操作与展示窗模板（文字 / 图片 / SVG / 随机前缀播报、字体导入、渐变背景等），与常驻进程 `EasyClassWidgets` 一体运行。
+- **易点 FloDot**：可自定义的常驻悬浮球，支持拖拽、左右贴边半隐藏、多屏跟随、内部图案颜色自定义（默认白色，适配浅色背景图）、展开菜单双模式编排（简易模式按标准按钮与行列自动拼装；完全自定义模式在真实展开窗里自由摆放按钮与触发区）、按钮快捷操作与展示窗模板（文字 / 图片 / SVG / 随机前缀播报、字体导入、渐变背景等），与常驻进程 `EasyClassWidgets` 一体运行。
 - **应用后端（BackendService）**：应用可在 `ec-package.json` 中声明常驻后端进程，由 Launcher 随桌面启动、监管、崩溃重启并随桌面退出。目前易点名的 `RandamerBackend` 提供「立即随机点名」快捷操作。
 - **核心进程互监**：Launcher / EasyCore / Widgets 等常驻进程互为守护，任一对端退出或无响应时自动拉起；同时通过退出意图标记与单实例互斥体避免「越清理越拉起」。
 - **健壮的安装器**：云端目录解析、多分发源（云端 / HTTP(S) / WebDAV）探测与 fallback、Range 多线程 / 多源并发下载、SHA-256 与大小校验、暂存目录原子切换、快捷方式创建与卸载清理。
@@ -196,7 +196,8 @@ EasyClass 课易桌面端：把 [EasyClass 课易](https://easyclass.zhrhello.to
 
 - `ec-package.json` 的 `backend` 字段声明后端入口（相对应用安装目录）。Launcher 启动后随桌面拉起所有已安装应用的后端：写入 `runtime/backend_<appid>.json`，通过 IPC `ping` 健康检查，崩溃或挂死时按指数退避重启（最长 30 秒），应用卸载后自动清理。
 - `RandamerBackend` 通过本地 EasyCore 访问本地名单（`/api/local-lists*`）、云端名单（`/api/cloud/forward`）与随机前缀（`/api/local-prefixes/broadcast`，回退链：云端个人 → 云端默认 → EasyCore 缓存 → 内置兜底），保护池（最近已抽学生）按按钮实例持久化在 `data/randamer_backend/state.json`。
-- FloDot 的配置权威在 `EasyClassWidgets` 进程：配置持久化到 `data/flodot/config.json`，资产（背景图、图片、SVG、字体）存放在 `data/flodot/assets/`。`flodot_app` 提供设置页并通过 Widgets IPC（`flodot.get_config` / `flodot.apply_config` / `flodot.preview_reveal` / `flodot.list_fonts`）读写配置与预览，通过 Launcher 获取应用列表、图标、快捷操作定义并调用应用后端。
+- FloDot 的配置权威在 `EasyClassWidgets` 进程：配置持久化到 `data/flodot/config.json`，资产（背景图、图片、SVG、字体）存放在 `data/flodot/assets/`。`flodot_app` 提供设置页并通过 Widgets IPC（`flodot.get_config` / `flodot.apply_config` / `flodot.preview_reveal` / `flodot.list_fonts` / `flodot.get_screen_info`）读写配置与预览，通过 Launcher 获取应用列表、图标、快捷操作定义并调用应用后端。
+- FloDot 菜单编排（schema 2）：`menu.mode` 为 `simple` 或 `custom`；窗口宽高、标准按钮尺寸、按钮触发区一律以相对 1920×1080 基准画布的比例保存，运行时按球所在屏幕可用区 `min(宽/1920, 高/1080)` 统一缩放，超过当前屏可用区 90% 时整体等比缩小；圆角为窗口短边比例（0–50%）。简易模式由 `menu.simple`（rows / cols / button_width / button_height）派生等尺寸网格；完全自定义模式由 `menu.custom`（width / height）与每个按钮的 `rect{x,y,w,h}`（相对窗口比例，缺省即未放置）组成，已放置触发区必须位于窗口内且互不相交。按钮内图标与文字按字号 12→8px（基准）阶梯适配：先换行再缩字号（图标等比），最小字号仍放不下视为非法；旧版像素菜单配置在首次加载时按球所在屏折算迁移为简易模式。
 - FloDot 悬浮球、展开菜单、展示窗全部由 PySide6 在 Widgets 进程内绘制：拖拽、左右贴边半隐藏、点击展开 / 收起、离开 1.5 秒自动收起、点击外部收起、多屏跟随、右键菜单；展示窗支持模板库（内置「默认模板」+ 新建 / 复制 / 重命名 / 删除）、元素拖拽缩放旋转吸附、渐变 / 图片背景、字体导入与随机前缀播报，约 3 秒或点击关闭。
 
 #### 7. 优雅退出

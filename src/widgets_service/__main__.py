@@ -376,6 +376,8 @@ class WidgetsApp:
                 return self.flodot.preview_reveal(params)
             if method == "flodot.list_fonts":
                 return self.flodot.list_fonts(params)
+            if method == "flodot.get_screen_info":
+                return self.flodot.get_screen_info(params)
             raise ValueError(f"未知方法: {method}")
         if method == "notify":
             title = str(params.get("title") or "EasyClass")

@@ -3,7 +3,7 @@ import copy
 import logging
 import threading
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QRect, Qt, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
@@ -11,6 +11,7 @@ from easyclass_sdk import ipc, launcher, paths
 
 from . import actions as actions_mod
 from . import config as config_mod
+from . import layout as layout_mod
 from .overlay import FloDotOverlay
 from .reveal import RevealWindow
 
@@ -36,8 +37,10 @@ class FloDotController(QObject):
         self.confirmRequested.connect(self._confirm_main, Qt.ConnectionType.QueuedConnection)
         self._reveal = None
 
-        self.config, needs_init = config_mod.load_config()
+        self.config, needs_init, migrated = config_mod.load_config(self._screen_avail_for_ball)
         self._init_position(needs_init)
+        if migrated:
+            self._save_current()
         try:
             config_mod.register_fonts(self.config.get("fonts") or [])
         except Exception:
@@ -60,6 +63,42 @@ class FloDotController(QObject):
     # ------------------------------------------------------------------
     # 启动位置与持久化
     # ------------------------------------------------------------------
+    def _screen_avail_for_ball(self, ball=None):
+        """球所在屏幕的可用区 (宽, 高)（Qt 逻辑像素）：按球矩形与各屏重叠面积最大判定。"""
+        try:
+            screens = QApplication.screens()
+        except Exception:
+            screens = []
+        if not screens:
+            return None
+        ball = ball if isinstance(ball, dict) else {}
+        try:
+            d = max(1, int(ball.get("diameter", 80)))
+            x = int(float(ball.get("x", 0)))
+            y = int(float(ball.get("y", 0)))
+        except Exception:
+            x = y = 0
+            d = 80
+        ball_rect = QRect(x, y, d, d)
+        best = None
+        best_area = -1
+        for scr in screens:
+            try:
+                inter = scr.geometry().intersected(ball_rect)
+                area = inter.width() * inter.height() if inter.isValid() else 0
+            except Exception:
+                area = 0
+            if area > best_area:
+                best_area = area
+                best = scr
+        if best is None:
+            best = QApplication.primaryScreen() or screens[0]
+        try:
+            geo = best.availableGeometry()
+            return (int(geo.width()), int(geo.height()))
+        except Exception:
+            return None
+
     def _init_position(self, needs_init: bool) -> None:
         screens = QApplication.screens()
         geos = [s.availableGeometry() for s in screens]
@@ -197,7 +236,12 @@ class FloDotController(QObject):
         if not isinstance(draft, dict):
             return {"ok": False, "errors": [{"path": "config", "message": "配置格式无效"}]}
         merged = config_mod.merge_config_defaults(draft)
-        errors = config_mod.validate_config(merged)
+        screen_size = None
+        try:
+            screen_size = self._screen_avail_for_ball(merged.get("ball") if isinstance(merged, dict) else None)
+        except Exception:
+            screen_size = None
+        errors = config_mod.validate_config(merged, screen_size=screen_size)
         if not errors:
             try:
                 errors.extend(config_mod.validate_fonts_qt(merged.get("fonts") or []))
@@ -261,6 +305,46 @@ class FloDotController(QObject):
             log.exception("读取导入字体失败")
             imported = []
         return {"ok": True, "system": families, "imported": imported}
+
+    def get_screen_info(self, params: dict = None) -> dict:
+        """球当前所在屏幕的可用区与缩放：设置页按真实像素预览与输入。"""
+        screen = None
+        try:
+            screen = self.overlay.current_screen() if self.overlay is not None else None
+        except Exception:
+            screen = None
+        try:
+            if screen is None:
+                screen = QApplication.primaryScreen()
+        except Exception:
+            screen = None
+        width = height = 0
+        dpr = 1.0
+        name = ""
+        try:
+            if screen is not None:
+                geo = screen.availableGeometry()
+                width, height = int(geo.width()), int(geo.height())
+                try:
+                    dpr = float(screen.devicePixelRatio())
+                except Exception:
+                    dpr = 1.0
+                try:
+                    name = str(screen.name() or "")
+                except Exception:
+                    name = ""
+        except Exception:
+            log.exception("读取 FloDot 所在屏幕信息失败")
+        if width <= 0 or height <= 0:
+            return {"ok": False, "error": "无法读取所在屏幕可用区"}
+        return {
+            "ok": True,
+            "width": width,
+            "height": height,
+            "dpr": dpr,
+            "name": name,
+            "scale": layout_mod.screen_scale(width, height),
+        }
 
     # ------------------------------------------------------------------
     # 显隐与托盘入口

@@ -278,6 +278,10 @@ def create_app(web_dir: Path) -> Flask:
             return jsonify(result), 400
         return jsonify(result), 200
 
+    @app.route("/api/flodot/screen-info", methods=["GET"])
+    def screen_info():
+        return _widgets_proxy("flodot.get_screen_info", {}, timeout=10.0)
+
     # ---------- 资产上传与读取 ----------
     @app.route("/api/flodot/assets", methods=["POST"])
     def upload_asset():

@@ -94,10 +94,99 @@
     if (!isInt(ball.diameter) || ball.diameter < 48 || ball.diameter > 120) add('ball.diameter', '球直径需为 48–120 的整数');
     if (!hex(ball.content_color)) add('ball.content_color', '悬浮球内部图案颜色需为 #RRGGBB 或 #RRGGBBAA 格式');
     const menu = draft.menu || {};
-    if (!isInt(menu.width) || menu.width < 120 || menu.width > 480) add('menu.width', '菜单宽度需为 120–480 的整数');
-    if (!isInt(menu.height) || menu.height < 48 || menu.height > 480) add('menu.height', '菜单高度需为 48–480 的整数');
-    if (!isInt(menu.rows) || menu.rows < 1 || menu.rows > 5) add('menu.rows', '行数需为 1–5 的整数');
-    if (!isInt(menu.cols) || menu.cols < 1 || menu.cols > 5) add('menu.cols', '列数需为 1–5 的整数');
+    /* 菜单编排：与后端 validate_config / layout.py 保持同一套规则 */
+    (function validateMenu() {
+      const M = FD.menuModel;
+      if (!M) return;
+      if (menu.mode !== 'simple' && menu.mode !== 'custom') add('menu.mode', '编排模式必须为 simple 或 custom');
+      const mode = menu.mode === 'custom' ? 'custom' : 'simple';
+      if (!isNum(menu.radius) || menu.radius < 0 || menu.radius > 0.5) add('menu.radius', '圆角需为 0–50% 的数值（占窗口短边比例）');
+      const simple = menu.simple;
+      let simpleOk = !!simple && typeof simple === 'object' && !Array.isArray(simple);
+      if (!simpleOk) add('menu.simple', '缺少简易模式配置');
+      const sObj = simpleOk ? simple : {};
+      if (!isInt(sObj.rows) || sObj.rows < 1 || sObj.rows > 5) { add('menu.simple.rows', '行数需为 1–5 的整数'); simpleOk = false; }
+      if (!isInt(sObj.cols) || sObj.cols < 1 || sObj.cols > 5) { add('menu.simple.cols', '列数需为 1–5 的整数'); simpleOk = false; }
+      if (!isNum(sObj.button_width) || sObj.button_width <= 0) { add('menu.simple.button_width', '标准按钮宽度需为大于 0 的比例值'); simpleOk = false; }
+      if (!isNum(sObj.button_height) || sObj.button_height <= 0) { add('menu.simple.button_height', '标准按钮高度需为大于 0 的比例值'); simpleOk = false; }
+      const custom = menu.custom;
+      let customOk = false;
+      if (custom === undefined || custom === null) {
+        if (mode === 'custom') add('menu.custom', '完全自定义模式缺少窗口尺寸配置');
+      } else if (typeof custom !== 'object' || Array.isArray(custom)) {
+        add('menu.custom', '自定义窗口配置格式无效');
+      } else {
+        customOk = true;
+        if (!isNum(custom.width) || custom.width <= 0) { add('menu.custom.width', '窗口宽度需为大于 0 的比例值'); customOk = false; }
+        if (!isNum(custom.height) || custom.height <= 0) { add('menu.custom.height', '窗口高度需为大于 0 的比例值'); customOk = false; }
+      }
+      const menuButtons = Array.isArray(menu.buttons) ? menu.buttons : [];
+      const placed = [];
+      menuButtons.forEach(function (b, i) {
+        if (!b || typeof b !== 'object') return;
+        const r = b.rect;
+        if (r === undefined || r === null) return;
+        const p = 'menu.buttons.' + i + '.rect';
+        if (typeof r !== 'object' || Array.isArray(r)) { add(p, '触发区格式无效'); return; }
+        let ok = true;
+        [['x', 'X'], ['y', 'Y'], ['w', '宽度'], ['h', '高度']].forEach(function (kv) {
+          if (!isNum(r[kv[0]])) { add(p + '.' + kv[0], '触发区' + kv[1] + '必须为数值'); ok = false; }
+        });
+        if (!ok) return;
+        if (r.w <= 0 || r.h <= 0) { add(p, '触发区宽高必须大于 0'); return; }
+        if (r.x < -1e-6 || r.y < -1e-6 || r.x + r.w > 1 + 1e-6 || r.y + r.h > 1 + 1e-6) { add(p, '触发区必须完整位于窗口内'); return; }
+        placed.push({ i: i, label: String(b.label || '').trim(), r: { x: r.x, y: r.y, w: r.w, h: r.h } });
+      });
+      for (let a = 0; a < placed.length; a++) {
+        for (let b2 = a + 1; b2 < placed.length; b2++) {
+          if (M.rectsOverlap(placed[a].r, placed[b2].r)) {
+            const na = placed[a].label || ('第 ' + (placed[a].i + 1) + ' 个按钮');
+            const nb = placed[b2].label || ('第 ' + (placed[b2].i + 1) + ' 个按钮');
+            add('menu.buttons.' + placed[b2].i + '.rect', '触发区与按钮「' + na + '」重叠，不同按钮不可交叉');
+            add('menu.buttons.' + placed[a].i + '.rect', '触发区与按钮「' + nb + '」重叠，不同按钮不可交叉');
+          }
+        }
+      }
+      const scr = M.screen();
+      if (scr && scr.width > 0 && scr.height > 0) {
+        const sc = M.screenScale(scr.width, scr.height);
+        if (mode === 'custom' && customOk) {
+          const cb = M.customBase(menu);
+          if (cb.width * sc > 0.9 * scr.width + 1e-6) add('menu.custom.width', '按当前屏幕换算后窗口宽度超过屏幕可用区宽度的 90%');
+          if (cb.height * sc > 0.9 * scr.height + 1e-6) add('menu.custom.height', '按当前屏幕换算后窗口高度超过屏幕可用区高度的 90%');
+        }
+        if (mode === 'simple' && simpleOk) {
+          const sb = M.simpleBase(menu);
+          if (sb.width * sc > 0.9 * scr.width + 1e-6) add('menu.simple.button_width', '按钮宽度 × 列数 按当前屏幕换算后超过屏幕可用区宽度的 90%');
+          if (sb.height * sc > 0.9 * scr.height + 1e-6) add('menu.simple.button_height', '按钮高度 × 行数 按当前屏幕换算后超过屏幕可用区高度的 90%');
+        }
+      }
+      if ((mode === 'simple' && simpleOk) || (mode === 'custom' && customOk)) {
+        const items = [];
+        if (mode === 'simple') {
+          const sb = M.simpleBase(menu);
+          const cap = sb.cols * sb.rows;
+          menuButtons.forEach(function (b, i) {
+            if (i >= cap || !M.buttonValid(b)) return;
+            items.push({ i: i, w: sb.cellW, h: sb.cellH, label: String(b.label || '').trim(), icon: M.buttonHasIcon(b) });
+          });
+        } else {
+          const cb = M.customBase(menu);
+          menuButtons.forEach(function (b, i) {
+            const r = b && b.rect;
+            if (!r || typeof r !== 'object' || !M.buttonValid(b)) return;
+            if (!isNum(r.w) || !isNum(r.h)) return;
+            items.push({ i: i, w: r.w * cb.width, h: r.h * cb.height, label: String(b.label || '').trim(), icon: M.buttonHasIcon(b) });
+          });
+        }
+        items.forEach(function (it) {
+          if (M.fitButton(it.w, it.h, it.label, it.icon).fits) return;
+          const nm = it.label || ('第 ' + (it.i + 1) + ' 个按钮');
+          if (mode === 'simple') add('menu.buttons.' + it.i + '.label', '当前标准按钮尺寸放不下按钮「' + nm + '」的图标与文字（字号已到下限），请缩短标签或放大按钮');
+          else add('menu.buttons.' + it.i + '.rect', '触发区尺寸放不下按钮「' + nm + '」的图标与文字（字号已到下限），请放大触发区或缩短标签');
+        });
+      }
+    })();
 
     /* ---- 背景与四态背景图 ---- */
     const bg = draft.background || {};

@@ -582,74 +582,8 @@
 
   /* ================= 菜单与按钮区 ================= */
   function renderMenuGrid() {
-    if (!els.menuGrid || !draft()) return;
-    const d = draft();
-    const menu = d.menu;
-    const rows = menu.rows, cols = menu.cols, cap = rows * cols;
-    const buttons = menu.buttons || [];
-    const s = ui();
-    els.menuGrid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
-    els.menuGrid.style.gridTemplateRows = 'repeat(' + rows + ', minmax(0, 1fr))';
-    els.menuGrid.style.aspectRatio = String(menu.width) + ' / ' + String(menu.height);
-    let html = '';
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const idx = r * cols + c;
-        const btn = idx < cap ? buttons[idx] : null;
-        if (btn) {
-          const sel = s.selectedButtonId === btn.id;
-          const isInert = !btn.action || btn.action.type === 'none' || !String(btn.label || '').trim();
-          html += '<button type="button" class="menu-cell filled' + (sel ? ' selected' : '') + (isInert ? ' is-inert' : '') + '" data-cell-btn="' + U.esc(btn.id) + '" title="' + U.esc(String(btn.label || '').trim() || '未命名按钮') + '">' +
-            '<span class="cell-icon">' + iconHtmlForButton(btn, '') + '</span>' +
-            '<span class="cell-label">' + U.esc(String(btn.label || '').trim() || '未命名') + '</span>' +
-            (isInert ? '<span class="cell-flag">空动作</span>' : '') +
-            '</button>';
-        } else {
-          const selEmpty = s.emptyCell && s.emptyCell.row === r && s.emptyCell.col === c;
-          html += '<button type="button" class="menu-cell empty' + (selEmpty ? ' selected-empty' : '') + '" data-row="' + r + '" data-col="' + c + '" title="空白格，点击添加按钮"><span class="cell-plus">＋</span></button>';
-        }
-      }
-    }
-    els.menuGrid.innerHTML = html;
-    if (els.menuSizeHint) els.menuSizeHint.textContent = menu.width + ' × ' + menu.height + ' px · ' + rows + ' 行 × ' + cols + ' 列';
-    document.querySelectorAll('#colsSeg button').forEach(function (b) {
-      b.classList.toggle('active', Number(b.getAttribute('data-cols')) === cols);
-    });
-    document.querySelectorAll('#rowsSeg button').forEach(function (b) {
-      b.classList.toggle('active', Number(b.getAttribute('data-rows')) === rows);
-    });
-    syncStaticFieldError('menu.cols');
-    syncStaticFieldError('menu.rows');
-    renderOverflowButtons();
-  }
-  function syncStaticFieldError(path) {
-    const wrapper = document.querySelector('#tab-buttons .menu-card .field[data-error-path="' + path + '"]');
-    if (!wrapper) return;
-    const msg = FD.store.getError(path);
-    wrapper.classList.toggle('has-error', !!msg);
-    let fe = wrapper.querySelector(':scope > .field-error');
-    if (fe) { fe.textContent = msg || ''; fe.hidden = !msg; }
-  }
-  function renderOverflowButtons() {
-    if (!els.overflowButtons || !draft()) return;
-    const d = draft();
-    const cap = d.menu.rows * d.menu.cols;
-    const buttons = d.menu.buttons || [];
-    const hidden = buttons.slice(cap);
-    if (!hidden.length) { els.overflowButtons.innerHTML = ''; return; }
-    const s = ui();
-    els.overflowButtons.innerHTML = '<div class="overflow-title">已隐藏（超出当前网格容量）<span class="count">' + hidden.length + '</span></div>' +
-      '<div class="overflow-list">' + hidden.map(function (btn, k) {
-        const idx = cap + k;
-        const sel = s.selectedButtonId === btn.id;
-        const lbl = String(btn.label || '').trim() || '未命名按钮';
-        return '<div class="overflow-item' + (sel ? ' selected' : '') + '" data-overflow-id="' + U.esc(btn.id) + '">' +
-          '<span class="overflow-idx">' + (idx + 1) + '</span>' + iconHtmlForButton(btn, '') +
-          '<span class="overflow-label">' + U.esc(lbl) + '</span>' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-overflow-edit="' + U.esc(btn.id) + '">编辑</button>' +
-          '<button type="button" class="btn btn-danger btn-sm" data-overflow-delete="' + U.esc(btn.id) + '">删除</button>' +
-          '</div>';
-      }).join('') + '</div>';
+    if (!draft() || !FD.menuEditor) return;
+    FD.menuEditor.refresh();
   }
 
   function openAppFieldHtml(ctx, p) {
@@ -848,9 +782,10 @@
     if (!root || !draft()) return;
     const s = ui(), d = draft();
     const buttons = d.menu.buttons || [];
+    const menuMode = d.menu.mode === 'custom' ? 'custom' : 'simple';
     const ctx = btnCtx();
     if (!ctx) {
-      if (s.emptyCell) {
+      if (menuMode === 'simple' && s.emptyCell) {
         const row = s.emptyCell.row, col = s.emptyCell.col;
         root.innerHTML = '<div class="card-head"><h2>空白格</h2></div>' +
           '<div class="empty-state"><div class="empty-plus">＋</div><div class="empty-title">第 ' + (row + 1) + ' 行 · 第 ' + (col + 1) + ' 列</div>' +
@@ -859,7 +794,9 @@
       } else {
         root.innerHTML = '<div class="card-head"><h2>按钮属性</h2></div>' +
           '<div class="empty-state"><div class="empty-plus">◉</div><div class="empty-title">未选择按钮</div>' +
-          '<p class="hint">点击左侧网格中的按钮进行编辑，或点击空白格添加新按钮。</p></div>';
+          '<p class="hint">' + (menuMode === 'custom'
+            ? '点击左侧画布中的按钮，或下方未放置列表中的按钮进行编辑；点击「添加按钮」新建。'
+            : '点击左侧菜单预览中的按钮进行编辑，或点击空白格添加新按钮。') + '</p></div>';
       }
       return;
     }
@@ -872,14 +809,27 @@
     if (!btn.icon || typeof btn.icon !== 'object') btn.icon = { mode: 'auto', asset: null };
     const icon = btn.icon;
     if (icon.mode !== 'custom') icon.mode = 'auto';
-    const rows = d.menu.rows, cols = d.menu.cols, cap = rows * cols;
-    const hidden = idx >= cap;
     const p = 'menu.buttons.' + idx;
-    const row = Math.floor(idx / cols) + 1, col = (idx % cols) + 1;
+    let whereText = '';
+    let hidden = false;
+    let unplaced = false;
+    let rows = 0, cols = 0, cap = 0, row = 0, col = 0;
+    if (menuMode === 'simple') {
+      const simple = d.menu.simple || {};
+      rows = Math.max(1, Number(simple.rows) || 1);
+      cols = Math.max(1, Number(simple.cols) || 1);
+      cap = rows * cols;
+      hidden = idx >= cap;
+      row = Math.floor(idx / cols) + 1; col = (idx % cols) + 1;
+      whereText = hidden ? '已隐藏（超出网格容量）' : ('第 ' + row + ' 行第 ' + col + ' 列');
+    } else {
+      unplaced = !(btn.rect && typeof btn.rect === 'object');
+      whereText = unplaced ? '未放置（未放入画布）' : '已放置';
+    }
 
     const html = [];
     html.push('<div class="card-head panel-head">' +
-      '<div><h2>按钮属性</h2><div class="panel-sub">第 ' + (idx + 1) + ' 个按钮 · ' + (hidden ? '已隐藏（超出网格容量）' : ('第 ' + row + ' 行第 ' + col + ' 列')) + '</div></div>' +
+      '<div><h2>按钮属性</h2><div class="panel-sub">第 ' + (idx + 1) + ' 个按钮 · ' + whereText + '</div></div>' +
       '<div class="panel-head-actions">' +
         '<button type="button" class="btn btn-ghost btn-sm" data-act="move-up"' + (idx === 0 ? ' disabled' : '') + '>上移</button>' +
         '<button type="button" class="btn btn-ghost btn-sm" data-act="move-down"' + (idx === buttons.length - 1 ? ' disabled' : '') + '>下移</button>' +
@@ -887,6 +837,15 @@
       '</div></div>');
     if (hidden) {
       html.push('<div class="notice warn">当前网格为 ' + rows + ' 行 × ' + cols + ' 列（最多显示 ' + cap + ' 个按钮），该按钮超出容量，不会显示在菜单中，但会保留在配置里。</div>');
+    }
+    if (unplaced) {
+      html.push('<div class="notice warn">该按钮尚未放入画布，不会显示在菜单中。可在左侧未放置列表把它拖进画布，或点「放入画布」自动找空位。</div>');
+    }
+    if (menuMode === 'custom' && !unplaced && btn.rect && typeof btn.rect === 'object') {
+      const cbase = (d.menu.custom && d.menu.custom.width) ? { w: Number(d.menu.custom.width) * 1920, h: Number(d.menu.custom.height) * 1080 } : null;
+      if (cbase) {
+        html.push('<div class="panel-sub" style="margin-bottom:10px">触发区：X ' + Math.round((Number(btn.rect.x) || 0) * cbase.w) + ' · Y ' + Math.round((Number(btn.rect.y) || 0) * cbase.h) + ' · ' + Math.round((Number(btn.rect.w) || 0) * cbase.w) + ' × ' + Math.round((Number(btn.rect.h) || 0) * cbase.h) + '（基准单位）</div>');
+      }
     }
     html.push(fieldHtml('动作类型',
       '<div class="segmented">' + [['none', '空'], ['open_app', '打开应用'], ['shortcut', '快捷操作'], ['run', '打开文件'], ['system', '系统操作']].map(function (o) {
@@ -1000,36 +959,19 @@
   }
 
   function updateGridCellLabel(btnId, label) {
-    if (!els.menuGrid) return;
-    const cell = els.menuGrid.querySelector('[data-cell-btn="' + String(btnId).replace(/["\\]/g, '\\$&') + '"]');
-    const txt = String(label || '').trim() || '未命名';
-    if (cell) {
-      const lbl = cell.querySelector('.cell-label');
-      if (lbl) lbl.textContent = txt;
-      cell.title = txt;
-      const btn = (draft().menu.buttons || []).find(function (b) { return b.id === btnId; });
-      const inert = !String(label || '').trim() || !btn || !btn.action || btn.action.type === 'none';
-      cell.classList.toggle('is-inert', inert);
-      const flag = cell.querySelector('.cell-flag');
-      if (flag) flag.hidden = !inert;
-    }
-    if (els.overflowButtons) {
-      const item = els.overflowButtons.querySelector('[data-overflow-id="' + String(btnId).replace(/["\\]/g, '\\$&') + '"] .overflow-label');
-      if (item) item.textContent = txt;
-    }
+    if (FD.menuEditor) FD.menuEditor.refresh();
   }
 
   function renderMenuSection() {
     if (!draft()) return;
-    renderMenuGrid();
-    renderOverflowButtons();
+    if (FD.menuEditor) FD.menuEditor.refresh();
     renderButtonPanel();
   }
 
   function clearButtonErrors() {
     FD.store.clearErrorsByPrefix('menu.buttons.');
   }
-  function addButtonFromEmpty() {
+  function addButton() {
     const d = draft(), buttons = d.menu.buttons || (d.menu.buttons = []);
     if (buttons.length >= 25) { FD.toast('按钮数量已达上限（25 个）', 'err'); return; }
     let n = 1;
@@ -1047,6 +989,9 @@
     ui().emptyCell = null;
     FD.store.touch('button-add');
     renderMenuSection();
+    if (d.menu.mode === 'custom') {
+      FD.toast('已添加按钮，请把它拖进画布或点击「放入画布」', 'info');
+    }
   }
   function moveButton(idx, delta) {
     const buttons = draft().menu.buttons || [];
@@ -1304,7 +1249,7 @@
     const idx = ctx ? ctx.idx : -1;
     const btn = ctx ? ctx.btn : null;
     switch (act) {
-      case 'add-empty': addButtonFromEmpty(); break;
+      case 'add-empty': addButton(); break;
       case 'move-up': if (ctx) moveButton(idx, -1); break;
       case 'move-down': if (ctx) moveButton(idx, 1); break;
       case 'delete-btn': if (ctx) deleteButton(idx); break;
@@ -1600,8 +1545,6 @@
     if (els.enabledSwitch) els.enabledSwitch.checked = !!d.enabled;
     if (els.ballDiameterRange) els.ballDiameterRange.value = String(ball.diameter);
     if (els.ballDiameterNum) els.ballDiameterNum.value = String(ball.diameter);
-    if (els.menuWidthNum) els.menuWidthNum.value = String(menu.width);
-    if (els.menuHeightNum) els.menuHeightNum.value = String(menu.height);
     if (els.bgColorHex) els.bgColorHex.value = typeof bg.color === 'string' ? bg.color : '';
     if (els.bgColorPicker) els.bgColorPicker.value = U.pickerHex(bg.color, '#1e90ff');
     const contentColor = typeof ball.content_color === 'string' ? ball.content_color : '#FFFFFF';
@@ -1627,13 +1570,11 @@
         fe.hidden = true;
       }
     });
-    syncStaticFieldError('menu.cols');
-    syncStaticFieldError('menu.rows');
   }
   function afterAppearanceGeometryChange() {
     syncAppearanceInputs();
     FD.bgEditor.refresh();
-    if (els.menuGrid) renderMenuGrid();
+    renderMenuGrid();
   }
   function bindAppearance() {
     els.enabledSwitch.addEventListener('change', function () {
@@ -1676,41 +1617,6 @@
       unmarkField(els.ballDiameterNum.closest('.field'));
       setDiameter(v);
     });
-
-    // 菜单宽 / 高
-    function bindMenuSize(input, key, min, max, label) {
-      input.addEventListener('input', function () {
-        const raw = input.value.trim();
-        const field = input.closest('.field');
-        if (raw === '' || !isFinite(Number(raw))) return;
-        const v = Number(raw);
-        if (Math.floor(v) !== v) { markField(field, label + '需为整数'); return; }
-        if (v < min || v > max) { markField(field, '范围 ' + min + '–' + max + ' px'); return; }
-        unmarkField(field);
-        if (draft().menu[key] === v) return;
-        draft().menu[key] = v;
-        FD.store.clearError('menu.' + key);
-        FD.store.touch('appearance-menu-size');
-        FD.bgEditor.refresh();
-        renderMenuGrid();
-      });
-      input.addEventListener('change', function () {
-        let v = Number(input.value);
-        if (!isFinite(v)) v = draft().menu[key];
-        v = U.clamp(Math.round(v), min, max);
-        input.value = String(v);
-        unmarkField(input.closest('.field'));
-        if (draft().menu[key] !== v) {
-          draft().menu[key] = v;
-          FD.store.clearError('menu.' + key);
-          FD.store.touch('appearance-menu-size');
-          FD.bgEditor.refresh();
-          renderMenuGrid();
-        }
-      });
-    }
-    bindMenuSize(els.menuWidthNum, 'width', 120, 480, '菜单宽度');
-    bindMenuSize(els.menuHeightNum, 'height', 48, 480, '菜单高度');
 
     // 背景颜色
     els.bgColorPicker.addEventListener('input', function () {
@@ -1830,7 +1736,7 @@
   function tabForPath(path) {
     const p = U.normPath(path);
     if (!p) return ui().activeTab;
-    if (p.indexOf('menu.buttons') === 0 || p === 'menu.rows' || p === 'menu.cols' || p.indexOf('menu.rows.') === 0 || p.indexOf('menu.cols.') === 0) return 'buttons';
+    if (p.indexOf('menu.') === 0) return 'buttons';
     if (p.indexOf('reveal_templates') === 0 || p.indexOf('fonts') === 0) return 'templates';
     return 'appearance';
   }
@@ -1976,9 +1882,15 @@
       updateSaveBar();
       FD.toast('已保存并应用', 'ok');
       const d = draft();
-      const cap = d.menu.rows * d.menu.cols;
       const total = (d.menu.buttons || []).length;
-      if (total > cap) FD.toast('有 ' + (total - cap) + ' 个按钮超出网格容量，已隐藏', 'info');
+      if (d.menu.mode === 'custom') {
+        const unplaced = (d.menu.buttons || []).filter(function (b) { return !(b && b.rect && typeof b.rect === 'object'); }).length;
+        if (unplaced) FD.toast('有 ' + unplaced + ' 个按钮尚未放入画布，不会显示', 'info');
+      } else {
+        const simple = d.menu.simple || {};
+        const cap = (Number(simple.rows) || 0) * (Number(simple.cols) || 0);
+        if (total > cap) FD.toast('有 ' + (total - cap) + ' 个按钮超出网格容量，已隐藏', 'info');
+      }
       // 后台刷新字体 / 应用 / 快捷操作数据（不阻塞）
       refreshSecondaryData();
       return;
@@ -2029,6 +1941,7 @@
     const res = await FD.api.getConfig();
     if (res.ok && res.data && res.data.ok !== false && res.data.config && typeof res.data.config === 'object') {
       FD.store.init(res.data.config);
+      try { await FD.menuEditor.initScreen(); } catch (e) { /* ignore */ }
       if (els.loadingState) els.loadingState.hidden = true;
       if (els.editorRoot) els.editorRoot.hidden = false;
       renderAll();
@@ -2070,7 +1983,10 @@
       p.classList.toggle('active', p.id === 'tab-' + tab);
     });
     if (draft()) {
-      if (tab === 'buttons') ensureButtonData();
+      if (tab === 'buttons') {
+        ensureButtonData();
+        if (FD.menuEditor && FD.menuEditor.refreshScreenInfo) FD.menuEditor.refreshScreenInfo();
+      }
       if (tab === 'templates') FD.templates.onShow();
     }
     if (!silent && els.main) { try { els.main.scrollTop = 0; } catch (e) { /* ignore */ } }
@@ -2100,67 +2016,6 @@
       FD.store.clearAllErrors();
       renderAll();
       FD.templates.refresh();
-    });
-    // 菜单网格
-    els.menuGrid.addEventListener('click', function (e) {
-      const cell = e.target.closest('.menu-cell');
-      if (!cell) return;
-      const s = ui();
-      if (cell.hasAttribute('data-cell-btn')) {
-        s.selectedButtonId = cell.getAttribute('data-cell-btn');
-        s.emptyCell = null;
-        s.openDropdown = null;
-        renderMenuGrid();
-        renderButtonPanel();
-      } else if (cell.hasAttribute('data-row')) {
-        s.selectedButtonId = null;
-        s.emptyCell = { row: Number(cell.getAttribute('data-row')), col: Number(cell.getAttribute('data-col')) };
-        s.openDropdown = null;
-        renderMenuGrid();
-        renderButtonPanel();
-      }
-    });
-    els.overflowButtons.addEventListener('click', function (e) {
-      const del = e.target.closest('[data-overflow-delete]');
-      const buttons = (draft().menu && draft().menu.buttons) || [];
-      if (del) {
-        const id = del.getAttribute('data-overflow-delete');
-        const idx = buttons.findIndex(function (b) { return b.id === id; });
-        if (idx >= 0) deleteButton(idx);
-        return;
-      }
-      const edit = e.target.closest('[data-overflow-edit]');
-      const item = e.target.closest('[data-overflow-id]');
-      const id = edit ? edit.getAttribute('data-overflow-edit') : (item ? item.getAttribute('data-overflow-id') : null);
-      if (id) {
-        ui().selectedButtonId = id;
-        ui().emptyCell = null;
-        ui().openDropdown = null;
-        renderMenuGrid();
-        renderButtonPanel();
-      }
-    });
-    els.colsSeg.addEventListener('click', function (e) {
-      const b = e.target.closest('button[data-cols]');
-      if (!b) return;
-      const v = Number(b.getAttribute('data-cols'));
-      if (draft().menu.cols === v) return;
-      draft().menu.cols = v;
-      FD.store.clearError('menu.cols');
-      FD.store.touch('menu-cols');
-      renderMenuGrid();
-      renderButtonPanel();
-    });
-    els.rowsSeg.addEventListener('click', function (e) {
-      const b = e.target.closest('button[data-rows]');
-      if (!b) return;
-      const v = Number(b.getAttribute('data-rows'));
-      if (draft().menu.rows === v) return;
-      draft().menu.rows = v;
-      FD.store.clearError('menu.rows');
-      FD.store.touch('menu-rows');
-      renderMenuGrid();
-      renderButtonPanel();
     });
     // 面板事件
     els.buttonPanel.addEventListener('click', onButtonPanelClick);
@@ -2210,8 +2065,6 @@
     els.enabledSwitch = $('enabledSwitch');
     els.ballDiameterRange = $('ballDiameterRange');
     els.ballDiameterNum = $('ballDiameterNum');
-    els.menuWidthNum = $('menuWidthNum');
-    els.menuHeightNum = $('menuHeightNum');
     els.bgColorPicker = $('bgColorPicker');
     els.bgColorHex = $('bgColorHex');
     els.ballContentColorPicker = $('ballContentColorPicker');
@@ -2219,12 +2072,8 @@
     els.bgOpacityRange = $('bgOpacityRange');
     els.bgOpacityNum = $('bgOpacityNum');
     // 按钮
-    els.menuGrid = $('menuGrid');
-    els.menuSizeHint = $('menuSizeHint');
-    els.overflowButtons = $('overflowButtons');
+    els.menuCard = $('menuCard');
     els.buttonPanel = $('buttonPanel');
-    els.colsSeg = $('colsSeg');
-    els.rowsSeg = $('rowsSeg');
     els.btnIconFile = $('btnIconFile');
 
     ui().iconUploadBusy = false;
@@ -2232,10 +2081,37 @@
 
     bindShell();
     bindAppearance();
+    if (els.menuCard && FD.menuEditor) FD.menuEditor.mount(els.menuCard);
     FD.bgEditor.mount($('bgEditorRoot'));
     FD.templates.init($('tab-templates'));
     boot();
   }
+
+  /* ================= 暴露给菜单编辑器（menu-editor.js）的接口 ================= */
+  function previewIconInfoFor(btn) {
+    if (!btn || typeof btn !== 'object') return null;
+    const ic = btn.icon || {};
+    if (ic.mode === 'custom') {
+      return { url: ic.asset ? FD.api.assetUrl(ic.asset) : '', text: btn.label || '图' };
+    }
+    const a = btn.action || {};
+    if (a.type === 'open_app' || a.type === 'system' || a.type === 'run') {
+      const info = autoIconInfo(btn);
+      return { url: info.url || '', text: info.text || btn.label || '按' };
+    }
+    return null;
+  }
+  FD.app = {
+    refreshMenu: renderMenuSection,
+    refreshPanel: renderButtonPanel,
+    addButton: addButton,
+    deleteButton: deleteButton,
+    moveButton: moveButton,
+    save: onSave,
+    reset: onReset,
+    iconInfoFor: previewIconInfoFor,
+    defaultTemplateId: defaultTemplateId
+  };
 
   let pendingIconBtnId = null;
 

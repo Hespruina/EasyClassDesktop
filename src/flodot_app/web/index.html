@@ -70,27 +70,6 @@
               <div class="field-error" hidden></div>
             </div>
 
-            <div class="grid-2">
-              <div class="field" data-error-path="menu.width">
-                <label class="field-label" for="menuWidthNum">菜单宽度</label>
-                <div class="inline-ctl">
-                  <input type="number" id="menuWidthNum" min="120" max="480" step="1" value="180">
-                  <span class="unit">px</span>
-                </div>
-                <div class="field-hint">120–480 px</div>
-                <div class="field-error" hidden></div>
-              </div>
-              <div class="field" data-error-path="menu.height">
-                <label class="field-label" for="menuHeightNum">菜单高度</label>
-                <div class="inline-ctl">
-                  <input type="number" id="menuHeightNum" min="48" max="480" step="1" value="80">
-                  <span class="unit">px</span>
-                </div>
-                <div class="field-hint">48–480 px</div>
-                <div class="field-error" hidden></div>
-              </div>
-            </div>
-
             <div class="field" data-error-path="background.color">
               <label class="field-label" for="bgColorHex">背景颜色</label>
               <div class="inline-ctl">
@@ -136,41 +115,7 @@
       <!-- ============ 菜单与按钮 ============ -->
       <section class="tab-panel" id="tab-buttons">
         <div class="buttons-layout">
-          <div class="card menu-card">
-            <div class="card-head">
-              <h2>菜单网格</h2>
-              <span class="muted mono" id="menuSizeHint" style="font-size:11.5px"></span>
-            </div>
-            <div class="field-row">
-              <div class="field" data-error-path="menu.cols">
-                <div class="field-label">列数</div>
-                <div class="segmented" id="colsSeg">
-                  <button type="button" data-cols="1">1</button>
-                  <button type="button" data-cols="2">2</button>
-                  <button type="button" data-cols="3">3</button>
-                  <button type="button" data-cols="4">4</button>
-                  <button type="button" data-cols="5">5</button>
-                </div>
-                <div class="field-error" hidden></div>
-              </div>
-              <div class="field" data-error-path="menu.rows">
-                <div class="field-label">行数</div>
-                <div class="segmented" id="rowsSeg">
-                  <button type="button" data-rows="1">1</button>
-                  <button type="button" data-rows="2">2</button>
-                  <button type="button" data-rows="3">3</button>
-                  <button type="button" data-rows="4">4</button>
-                  <button type="button" data-rows="5">5</button>
-                </div>
-                <div class="field-error" hidden></div>
-              </div>
-            </div>
-            <div class="menu-grid-wrap">
-              <div class="menu-grid-preview" id="menuGrid"></div>
-            </div>
-            <div class="hint">按当前菜单宽高比例预览。点击有内容的格子编辑按钮；点击空白格可在该菜单中添加按钮。实际显示时动作或标签为空的按钮不绘制。</div>
-            <div id="overflowButtons"></div>
-          </div>
+          <div class="card menu-card" id="menuCard"></div>
 
           <div class="card button-panel" id="buttonPanel"></div>
         </div>
@@ -203,6 +148,7 @@
 <script src="/static/api.js"></script>
 <script src="/static/state.js"></script>
 <script src="/static/validate.js"></script>
+<script src="/static/menu-editor.js"></script>
 <script src="/static/background-editor.js"></script>
 <script src="/static/template-editor.js"></script>
 <script src="/static/app.js"></script>

@@ -28,7 +28,6 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
-    QFontMetrics,
     QPainter,
     QPainterPath,
     QPen,
@@ -41,13 +40,13 @@ from easyclass_sdk import paths, winactions
 
 from . import action_defs
 from . import config as config_mod
+from . import layout as layout_mod
 from .render_util import load_pixmap, load_pixmap_from_path, load_svg_pixmap, parse_color
 
 log = logging.getLogger("widgets_service.flodot.overlay")
 
 MIN_RADIUS = 18
 SNAP_DISTANCE = 25
-MENU_RADIUS = 15
 MENU_LEAVE_TIMEOUT = 1500
 MENU_ANIM_DURATION = 300
 MENU_DRAG_THRESHOLD = 15
@@ -55,7 +54,6 @@ MENU_TO_BALL_ANIM_DURATION = 200
 ELEMENT_FADE_DURATION = 100
 MORPH_ANIM_DURATION = 500
 SNAP_DRAG_PROGRESS_DISTANCE = 40
-MENU_ICON_SIZE = 24
 
 
 class FloDotOverlay(QWidget):
@@ -78,8 +76,13 @@ class FloDotOverlay(QWidget):
         self._states = {}
         self._menu_w = 180
         self._menu_h = 80
-        self._rows = 2
-        self._cols = 1
+        self._menu_base_w = 180.0
+        self._menu_base_h = 80.0
+        self._menu_scale = 1.0
+        self._menu_radius = 15.0
+        self._menu_mode = "simple"
+        self._menu_cfg = None
+        self._menu_hits = []
         self._buttons = []
         self._icon_cache = {}
         self._app_icon_cache = None
@@ -163,9 +166,6 @@ class FloDotOverlay(QWidget):
         self._menu_from_snap = False
         self._menu_from_snap_side = None
 
-        # 菜单项区域（实时计算）
-        self._menu_items = []
-
         # 鼠标离开菜单定时器
         self._menu_leave_timer = QTimer(self)
         self._menu_leave_timer.setSingleShot(True)
@@ -228,10 +228,8 @@ class FloDotOverlay(QWidget):
                 self._states[key] = {"offset_x": 0.0, "offset_y": 0.0, "scale": 1.0}
         asset = image.get("asset")
         self._bg_image = load_pixmap(asset) if asset else None
-        self._menu_w = max(1, int(menu.get("width", 180)))
-        self._menu_h = max(1, int(menu.get("height", 80)))
-        self._rows = max(1, int(menu.get("rows", 2)))
-        self._cols = max(1, int(menu.get("cols", 1)))
+        self._menu_cfg = copy.deepcopy(menu) if isinstance(menu, dict) else {}
+        self._recompute_menu_metrics()
         buttons = menu.get("buttons")
         self._buttons = copy.deepcopy(buttons) if isinstance(buttons, list) else []
         self._icon_cache = {}
@@ -283,6 +281,7 @@ class FloDotOverlay(QWidget):
         self._stop_animations()
         self._force_close_menu()
         self._load_visual_config(self._config)
+        self._recompute_menu_metrics()
         ball = config.get("ball") or {}
         screens = QApplication.screens()
         self._screens = screens
@@ -347,6 +346,7 @@ class FloDotOverlay(QWidget):
                 self.positionChanged.emit(int(x), int(y), bool(self._is_snapped), self._snap_side or "")
         else:
             self.setFixedSize(d, d)
+        self._recompute_menu_metrics()
         self._update_mask()
         self.update()
 
@@ -509,24 +509,35 @@ class FloDotOverlay(QWidget):
 
     def _update_mask(self) -> None:
         rect = QRectF(self.rect())
-        path = QPainterPath()
-        path.addRoundedRect(rect, self._corner_radius, self._corner_radius)
         need_clip = (
             self._clip_factor > 0
             and not self._menu_open
             and (not self._menu_animating or self._close_to_snap)
             and not self._menu_to_ball_animating
         )
-        if need_clip:
-            clip_width = int(rect.width() // 2 * self._clip_factor)
-            side = self._effective_side()
-            if side == "left":
-                clip_rect = QRect(0, 0, clip_width, int(rect.height()))
-            else:
-                clip_rect = QRect(int(rect.width()) - clip_width, 0, clip_width, int(rect.height()))
-            clip_path = QPainterPath()
-            clip_path.addRect(QRectF(clip_rect))
-            path = path.subtracted(clip_path)
+        # 窗口蒙版是 1 位 QRegion，会把圆角/胶囊边缘裁成阶梯状锯齿（丢失抗锯齿）。
+        # 只在真正的贴边裁切过程（裁切动画或拖动贴边进度中）才需要蒙版；
+        # 常规球、展开菜单、淡入/缩放动画以及稳定贴边态（隐藏半边已在屏幕外）
+        # 一律不用蒙版，形状由带抗锯齿的半透明绘制决定，透明像素不显示也不拦截点击。
+        anim_active = (
+            self._menu_animating
+            or self._menu_to_ball_animating
+            or self._morph_anim.state() == QVariantAnimation.State.Running
+        )
+        if not need_clip or not (anim_active or self._is_dragging or self._drag_from_snap):
+            self.clearMask()
+            return
+        path = QPainterPath()
+        path.addRoundedRect(rect, self._corner_radius, self._corner_radius)
+        clip_width = int(rect.width() // 2 * self._clip_factor)
+        side = self._effective_side()
+        if side == "left":
+            clip_rect = QRect(0, 0, clip_width, int(rect.height()))
+        else:
+            clip_rect = QRect(int(rect.width()) - clip_width, 0, clip_width, int(rect.height()))
+        clip_path = QPainterPath()
+        clip_path.addRect(QRectF(clip_rect))
+        path = path.subtracted(clip_path)
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     def _draw_clip_active(self) -> bool:
@@ -637,24 +648,51 @@ class FloDotOverlay(QWidget):
         painter.setBrush(QBrush(dot_color))
         painter.drawEllipse(dot_rect)
 
-    # ---------- 菜单位置网格与菜单绘制 ----------
-    def _menu_grid(self) -> list:
-        rect = self.rect()
-        rows, cols = max(1, self._rows), max(1, self._cols)
-        col_edges = [int(round(rect.width() * c / cols)) for c in range(cols + 1)]
-        row_edges = [int(round(rect.height() * r / rows)) for r in range(rows + 1)]
-        cells = []
-        for r in range(rows):
-            for c in range(cols):
-                cells.append(
-                    QRect(
-                        col_edges[c],
-                        row_edges[r],
-                        max(1, col_edges[c + 1] - col_edges[c]),
-                        max(1, row_edges[r + 1] - row_edges[r]),
-                    )
+    # ---------- 菜单比例布局、命中矩形与菜单绘制 ----------
+    def _recompute_menu_metrics(self) -> None:
+        """按当前屏与菜单配置重算菜单像素尺寸、圆角与按钮命中矩形。
+
+        配置里存的是相对 1920×1080 基准画布的比例；运行时乘所在屏的统一缩放
+        系数 s = min(可用宽/1920, 可用高/1080)，若仍超过当前屏可用区 90%
+        再整体等比缩小（不改配置），保证换到更小/不同长宽比的屏也能完整显示。
+        """
+        menu = self._menu_cfg if isinstance(getattr(self, "_menu_cfg", None), dict) else {}
+        base = layout_mod.menu_base_size(menu)
+        self._menu_base_w = float(base["width"])
+        self._menu_base_h = float(base["height"])
+        try:
+            geo = self._screen_geo()
+            eff, _s, _k = layout_mod.effective_scale(menu, geo.width(), geo.height())
+        except Exception:
+            eff = 1.0
+        self._menu_scale = float(eff) if eff > 0 else 1.0
+        self._menu_w = max(1, int(round(self._menu_base_w * self._menu_scale)))
+        self._menu_h = max(1, int(round(self._menu_base_h * self._menu_scale)))
+        self._menu_radius = max(0.0, layout_mod.menu_radius_base(menu) * self._menu_scale)
+        self._menu_mode = layout_mod.menu_mode(menu)
+        self._menu_hits = self._build_menu_hits(menu)
+
+    def _build_menu_hits(self, menu=None):
+        if menu is None:
+            menu = self._menu_cfg if isinstance(getattr(self, "_menu_cfg", None), dict) else {}
+        eff = self._menu_scale
+        hits = []
+        if self._menu_mode == "custom":
+            items = layout_mod.placed_buttons_base(menu)
+        else:
+            items = layout_mod.simple_cells_base(menu)
+        for item in items:
+            left = int(round(item["x"] * eff))
+            top = int(round(item["y"] * eff))
+            right = int(round((item["x"] + item["w"]) * eff))
+            bottom = int(round((item["y"] + item["h"]) * eff))
+            hits.append(
+                (
+                    int(item["index"]),
+                    QRect(left, top, max(1, right - left), max(1, bottom - top)),
                 )
-        return cells
+            )
+        return hits
 
     def _button_valid(self, button) -> bool:
         if not isinstance(button, dict):
@@ -762,68 +800,99 @@ class FloDotOverlay(QWidget):
         return pm
 
     def _draw_menu_elements(self, painter: QPainter, rect: QRect) -> None:
-        cells = self._menu_grid()
-        self._menu_items = cells
-        rows, cols = max(1, self._rows), max(1, self._cols)
-        painter.setPen(QPen(QColor(255, 255, 255, 100), 1))
-        for c in range(1, cols):
-            x = int(round(rect.width() * c / cols))
-            painter.drawLine(x, 0, x, rect.height())
-        for r in range(1, rows):
-            y = int(round(rect.height() * r / rows))
-            painter.drawLine(0, y, rect.width(), y)
-        if not self._buttons:
+        """在基准坐标里绘制菜单内容，再由 painter.scale 统一放大到像素。
+
+        图标与文字按 layout.fit_button 的结果排版：字号阶梯 12→8px（基准），
+        放不下先换行，再缩字号（图标等比），最小字号仍放不下则认为该尺寸非法。
+        """
+        menu = self._menu_cfg if isinstance(self._menu_cfg, dict) else {}
+        eff = float(self._menu_scale or 0.0)
+        if eff <= 0:
             return
-        font = QFont("Microsoft YaHei")
-        font.setPointSize(9)
-        font.setBold(True)
-        painter.setFont(font)
-        fm = QFontMetrics(font)
-        text_h = fm.height()
+        buttons = layout_mod.buttons_of(menu)
+        painter.save()
+        painter.scale(eff, eff)
+        if self._menu_mode == "custom":
+            items = layout_mod.placed_buttons_base(menu)
+        else:
+            sb = layout_mod.simple_base_size(menu.get("simple"))
+            painter.setPen(QPen(QColor(255, 255, 255, 100), 1))
+            for c in range(1, sb["cols"]):
+                x = c * sb["cell_width"]
+                painter.drawLine(QPointF(x, 0.0), QPointF(x, sb["height"]))
+            for r in range(1, sb["rows"]):
+                y = r * sb["cell_height"]
+                painter.drawLine(QPointF(0.0, y), QPointF(sb["width"], y))
+            items = layout_mod.simple_cells_base(menu)
         pen = QPen(QColor(255, 255, 255, 230), 1)
-        for i, cell in enumerate(cells):
-            if i >= len(self._buttons):
-                break
-            button = self._buttons[i]
-            if not self._button_valid(button):
+        for item in items:
+            i = int(item["index"])
+            if i < 0 or i >= len(buttons):
+                continue
+            button = buttons[i]
+            if not layout_mod.button_valid(button):
                 continue
             label = str(button.get("label") or "").strip()
             icon_pm = self._button_icon(button)
-            has_icon = icon_pm is not None and not icon_pm.isNull() and cell.height() >= MENU_ICON_SIZE + 11
-            if has_icon:
-                top = cell.top() + max(1, (cell.height() - MENU_ICON_SIZE - text_h) // 2)
-                icon_rect = QRect(cell.center().x() - MENU_ICON_SIZE // 2, top, MENU_ICON_SIZE, MENU_ICON_SIZE)
-                scaled = icon_pm.scaled(
-                    MENU_ICON_SIZE,
-                    MENU_ICON_SIZE,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
+            has_icon_actual = icon_pm is not None and not icon_pm.isNull()
+            has_icon_rule = layout_mod.button_has_icon_rule(button)
+            fit = layout_mod.fit_button(item["w"], item["h"], label, has_icon_actual)
+            if not fit.get("fits") and has_icon_rule:
+                fit = layout_mod.fit_button(item["w"], item["h"], label, has_icon_rule)
+            lines = fit.get("lines") or []
+            fpx = int(fit.get("font") or 0)
+            if fpx <= 0 or not lines:
+                continue
+            need_clip = not fit.get("fits")
+            if need_clip:
+                # 旧配置/手改配置可能低于可读下限：按最小字号裁剪到触发区内，绝不溢出
+                painter.save()
+                painter.setClipRect(
+                    QRectF(float(item["x"]), float(item["y"]), float(item["w"]), float(item["h"]))
                 )
-                painter.drawPixmap(
-                    QRect(
-                        icon_rect.center().x() - scaled.width() // 2,
-                        icon_rect.center().y() - scaled.height() // 2,
-                        scaled.width(),
-                        scaled.height(),
-                    ),
-                    scaled,
-                )
-                text_top = top + MENU_ICON_SIZE
-                text_rect = QRect(
-                    cell.left() + 3,
-                    text_top,
-                    max(1, cell.width() - 6),
-                    max(text_h, cell.bottom() + 1 - text_top),
-                )
-            else:
-                text_rect = QRect(cell.left() + 3, cell.top(), max(1, cell.width() - 6), cell.height())
-            elided = fm.elidedText(label, Qt.TextElideMode.ElideRight, text_rect.width())
-            painter.setPen(pen)
-            painter.drawText(
-                text_rect,
-                int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
-                elided,
-            )
+            lh = float(fit.get("line_height") or 0.0)
+            block_w = float(fit.get("block_w") or 0.0)
+            block_h = float(fit.get("block_h") or 0.0)
+            bx = float(item["x"]) + (float(item["w"]) - block_w) / 2.0
+            by = float(item["y"]) + (float(item["h"]) - block_h) / 2.0
+            ipx = float(fit.get("icon") or 0.0) if has_icon_actual else 0.0
+            if has_icon_actual and ipx > 0:
+                icon_x = bx + (block_w - ipx) / 2.0
+                target_px = max(1, int(round(ipx * eff)))
+                try:
+                    scaled = icon_pm.scaled(
+                        target_px,
+                        target_px,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    w_base = scaled.width() / eff
+                    h_base = scaled.height() / eff
+                    cx = icon_x + ipx / 2.0
+                    cy = by + ipx / 2.0
+                    painter.drawPixmap(
+                        QRectF(cx - w_base / 2.0, cy - h_base / 2.0, w_base, h_base),
+                        scaled,
+                        QRectF(scaled.rect()),
+                    )
+                except Exception:
+                    log.exception("绘制 FloDot 按钮图标失败: %s", button.get("id"))
+            if lines:
+                font = QFont("Microsoft YaHei")
+                font.setPixelSize(fpx)
+                font.setBold(True)
+                painter.setFont(font)
+                painter.setPen(pen)
+                text_y = by + (ipx if has_icon_actual else 0.0)
+                for k, line in enumerate(lines):
+                    painter.drawText(
+                        QRectF(bx, text_y + k * lh, block_w, lh),
+                        int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+                        line,
+                    )
+            if need_clip:
+                painter.restore()
+        painter.restore()
 
     # ------------------------------------------------------------------
     # 背景图屏幕坐标放置与三态线性插值
@@ -993,7 +1062,7 @@ class FloDotOverlay(QWidget):
                 target_x = max(geo.left(), min(target_x, geo.right() - target_width))
                 target_y = max(geo.top(), min(target_y, geo.bottom() - target_height))
             self._menu_target_rect = QRect(target_x, target_y, target_width, target_height)
-            self._menu_target_radius = float(MENU_RADIUS)
+            self._menu_target_radius = float(self._menu_radius)
             self._menu_from_snap_side_for_anim = from_snap_side if from_snap_side else None
             self._close_to_snap = False
             if from_snap_side:
@@ -1079,7 +1148,7 @@ class FloDotOverlay(QWidget):
             # 展开完成
             self._menu_open = True
             self.setFixedSize(self._menu_w, self._menu_h)
-            self._corner_radius = float(MENU_RADIUS)
+            self._corner_radius = float(self._menu_radius)
             self._clip_factor = 0.0
             self._menu_from_snap_side_for_anim = None
             self._close_to_snap = False
@@ -1497,11 +1566,9 @@ class FloDotOverlay(QWidget):
             delta = event.globalPosition().toPoint() - self._menu_press_global
             if delta.manhattanLength() <= MENU_DRAG_THRESHOLD:
                 pos = self.mapFromGlobal(event.globalPosition().toPoint())
-                cells = self._menu_grid()
-                self._menu_items = cells
-                for i, cell in enumerate(cells):
-                    if cell.contains(pos):
-                        if i < len(self._buttons):
+                for i, hit_rect in self._menu_hits:
+                    if hit_rect.contains(pos):
+                        if 0 <= i < len(self._buttons):
                             button = self._buttons[i]
                             if self._button_valid(button):
                                 self.close_menu()
@@ -1614,4 +1681,15 @@ class FloDotOverlay(QWidget):
                 best_key = key
                 best = screen
         if best is not None:
+            changed = best is not self._current_screen
             self._current_screen = best
+            if (
+                changed
+                and isinstance(getattr(self, "_menu_cfg", None), dict)
+                and not self._menu_open
+                and not self._menu_animating
+            ):
+                try:
+                    self._recompute_menu_metrics()
+                except Exception:
+                    log.exception("切换屏幕后重算 FloDot 菜单布局失败")

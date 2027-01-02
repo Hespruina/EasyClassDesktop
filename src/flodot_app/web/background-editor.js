@@ -3,7 +3,6 @@
   'use strict';
   const FD = window.FD = window.FD || {};
   const U = FD.util;
-  const MENU_RADIUS = 15;
   const STATE_NAMES = ['normal', 'expanded', 'snap_left', 'snap_right'];
 
   const BG = {
@@ -59,7 +58,8 @@
   function computeRect(name) {
     const draft = FD.store.draft;
     if (name === 'expanded') {
-      return { w: Math.max(1, Number(draft.menu.width) || 180), h: Math.max(1, Number(draft.menu.height) || 80) };
+      const m = FD.menuModel.runtimeMetrics(draft.menu, FD.menuModel.screen());
+      return { w: Math.max(1, m.pxW), h: Math.max(1, m.pxH) };
     }
     const d = Math.max(1, Number(draft.ball.diameter) || 80);
     return { w: d, h: d };
@@ -102,7 +102,9 @@
       rect: rect, drawW: drawW, drawH: drawH,
       left: cx - drawW / 2, top: cy - drawH / 2, cx: cx, cy: cy,
       scale: scale,
-      radius: name === 'expanded' ? Math.min(MENU_RADIUS, rect.w / 2, rect.h / 2) : rect.w / 2
+      radius: name === 'expanded'
+        ? Math.min(FD.menuModel.runtimeMetrics(draft.menu, FD.menuModel.screen()).radius, rect.w / 2, rect.h / 2)
+        : rect.w / 2
     };
   }
   // 贴边形态用真实半圆裁剪：左贴边显示右半圆（平直边在左），右贴边显示左半圆（平直边在右）
@@ -214,7 +216,10 @@
     h += '<div class="bg-viewport" data-bg-viewport="1">' +
       '<div class="bg-captions">' +
         '<span class="bg-caption ' + (BG.selected === 'normal' ? 'selected' : '') + '" data-bg-caption="normal">常规形态 · ⌀' + draft.ball.diameter + '</span>' +
-        '<span class="bg-caption ' + (BG.selected === 'expanded' ? 'selected' : '') + '" data-bg-caption="expanded">展开形态 · ' + draft.menu.width + '×' + draft.menu.height + '</span>' +
+        '<span class="bg-caption ' + (BG.selected === 'expanded' ? 'selected' : '') + '" data-bg-caption="expanded">展开形态 · ' + (function () {
+          const em = FD.menuModel.runtimeMetrics(draft.menu, FD.menuModel.screen());
+          return em.pxW + '×' + em.pxH + ' px';
+        })() + '</span>' +
         '<span class="bg-caption ' + (BG.selected === 'snap_left' ? 'selected' : '') + '" data-bg-caption="snap_left">左贴边 · ⌀' + draft.ball.diameter + '</span>' +
         '<span class="bg-caption ' + (BG.selected === 'snap_right' ? 'selected' : '') + '" data-bg-caption="snap_right">右贴边 · ⌀' + draft.ball.diameter + '</span>' +
       '</div>' +

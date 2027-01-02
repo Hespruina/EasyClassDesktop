@@ -79,6 +79,8 @@ MIGRATIONS: Dict[str, MigrationStep] = {
     '0.0.10': MigrationStep(to='0.0.11', steps=[]),
     # v0.0.12：启动器多任务队列/任务中心/欢迎页与 FloDot 对话框置顶（无核心库结构变更）
     '0.0.11': MigrationStep(to='0.0.12', steps=[]),
+    # v0.0.13：FloDot 菜单双模式编排 schema2 与 Randamer 抵扣后排名（无核心库结构变更）
+    '0.0.12': MigrationStep(to='0.0.13', steps=[]),
 }
 
 

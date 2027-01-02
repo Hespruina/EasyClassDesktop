@@ -42,6 +42,9 @@
     getConfig: function () {
       return request('/api/flodot/config', { method: 'GET' });
     },
+    getScreenInfo: function () {
+      return request('/api/flodot/screen-info', { method: 'GET' });
+    },
     putConfig: function (config) {
       return request('/api/flodot/config', {
         method: 'PUT',
