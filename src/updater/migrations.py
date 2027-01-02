@@ -77,6 +77,8 @@ MIGRATIONS: Dict[str, MigrationStep] = {
     '0.0.9': MigrationStep(to='0.0.10', steps=[]),
     # v0.0.11：FloDot 系统操作/管理员提权（配置在 flodot/config.json，无核心库结构变更）
     '0.0.10': MigrationStep(to='0.0.11', steps=[]),
+    # v0.0.12：启动器多任务队列/任务中心/欢迎页与 FloDot 对话框置顶（无核心库结构变更）
+    '0.0.11': MigrationStep(to='0.0.12', steps=[]),
 }
 
 
