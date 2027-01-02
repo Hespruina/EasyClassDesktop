@@ -2,6 +2,7 @@
 
 职责：系统托盘、悬浮窗、通知、文件对话框。通过本地 TCP JSON-Lines IPC 暴露能力。
 """
+import ctypes
 import json
 import logging
 import os
@@ -126,6 +127,63 @@ class FloatingWindow(QLabel):
 
     def mouseReleaseEvent(self, event):
         self._drag_pos = None
+
+
+def _flodot_main_hwnd() -> int:
+    """从 Webview 服务查询 FloDot 主窗口 HWND；失败时返回 0。"""
+    try:
+        info = paths.read_runtime("webview") or {}
+        port = int(info.get("port") or 0)
+        token = str(info.get("admin_token") or "")
+        if port <= 0 or not token:
+            return 0
+        res = ipc.hello_call(
+            port,
+            {"role": "admin", "token": token},
+            "window.hwnd",
+            {"tool_id": "FloDot", "window_id": "main"},
+            timeout=2.0,
+        )
+        if isinstance(res, dict):
+            return int(res.get("hwnd") or 0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("查询 FloDot 窗口句柄失败: %s", exc)
+    return 0
+
+
+def _set_owner_and_topmost(dialog_hwnd: int, owner_hwnd: int) -> None:
+    """把对话框的原生 Owner 设为 FloDot 主窗口并临时置顶，压过悬浮球等置顶窗口。"""
+    if os.name != "nt" or not dialog_hwnd:
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        GWLP_HWNDPARENT = -8
+        if owner_hwnd:
+            if hasattr(user32, "SetWindowLongPtrW"):
+                user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+                user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+                user32.SetWindowLongPtrW(ctypes.c_void_p(dialog_hwnd), GWLP_HWNDPARENT, ctypes.c_void_p(owner_hwnd))
+            else:
+                user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+                user32.SetWindowLongW.restype = ctypes.c_void_p
+                user32.SetWindowLongW(ctypes.c_void_p(dialog_hwnd), GWLP_HWNDPARENT, ctypes.c_void_p(owner_hwnd))
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
+        ]
+        user32.SetWindowPos.restype = ctypes.c_int
+        HWND_TOPMOST = -1
+        SWP_NOSIZE, SWP_NOMOVE, SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0040
+        user32.SetWindowPos(
+            ctypes.c_void_p(dialog_hwnd),
+            ctypes.c_void_p(HWND_TOPMOST),
+            0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
+        )
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_int
+        user32.SetForegroundWindow(ctypes.c_void_p(dialog_hwnd))
+    except Exception:
+        log.exception("设置对话框 Owner/置顶失败")
 
 
 class WidgetsApp:
@@ -328,12 +386,12 @@ class WidgetsApp:
             title = str(params.get("title") or "选择文件")
             directory = str(params.get("directory") or "")
             filters = str(params.get("filters") or "所有文件 (*.*)")
-            path, _ = QFileDialog.getOpenFileName(None, title, directory, filters)
+            path = self._run_modal_dialog(title, directory, filters, folder=False)
             return {"ok": True, "path": path or None}
         if method == "open_folder_dialog":
             title = str(params.get("title") or "选择文件夹")
             directory = str(params.get("directory") or "")
-            path = QFileDialog.getExistingDirectory(None, title, directory)
+            path = self._run_modal_dialog(title, directory, "", folder=True)
             return {"ok": True, "path": path or None}
         if method == "floating.show":
             text = str(params.get("text") or "EasyClass 运行中")
@@ -361,6 +419,99 @@ class WidgetsApp:
             self.app.quit()
             return {"ok": True}
         raise ValueError(f"未知方法: {method}")
+
+    def _run_modal_dialog(self, title: str, directory: str, filters: str, folder: bool = False) -> str:
+        """以 FloDot 主窗口为 Owner 打开应用级模态文件对话框，打开期间禁用主窗口与置顶悬浮窗。"""
+        owner = _flodot_main_hwnd()
+        disabled = []
+        user32 = None
+        if os.name == "nt":
+            try:
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.EnableWindow.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+                user32.EnableWindow.restype = ctypes.c_bool
+                user32.IsWindow.argtypes = [ctypes.c_void_p]
+                user32.IsWindow.restype = ctypes.c_bool
+                user32.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+                user32.IsWindowEnabled.restype = ctypes.c_bool
+            except Exception:
+                user32 = None
+        if user32 is not None:
+            targets = []
+            if owner:
+                targets.append(owner)
+            for widget in QApplication.topLevelWidgets():
+                try:
+                    if widget.isVisible():
+                        hwnd = int(widget.winId())
+                        if hwnd and hwnd not in targets:
+                            targets.append(hwnd)
+                except Exception:
+                    continue
+            for hwnd in targets:
+                try:
+                    if user32.IsWindow(ctypes.c_void_p(hwnd)) and user32.IsWindowEnabled(ctypes.c_void_p(hwnd)):
+                        if user32.EnableWindow(ctypes.c_void_p(hwnd), False):
+                            disabled.append(hwnd)
+                except Exception:
+                    pass
+
+        dlg = QFileDialog(None, title, directory)
+        if folder:
+            dlg.setOption(QFileDialog.Option.ShowDirsOnly, True)
+            dlg.setFileMode(QFileDialog.FileMode.Directory)
+        else:
+            dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
+            dlg.setNameFilter(filters or "所有文件 (*.*)")
+        try:
+            dlg.setOption(QFileDialog.Option.DontUseNativeDialog, False)
+        except Exception:
+            pass
+        dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+        def _attach():
+            try:
+                hwnd = int(dlg.winId())
+                if hwnd:
+                    _set_owner_and_topmost(hwnd, owner)
+            except Exception:
+                log.debug("附加对话框 Owner 失败", exc_info=True)
+
+        timer = None
+        if owner:
+            timer = QTimer(dlg)
+            timer.timeout.connect(_attach)
+            timer.start(40)
+            QTimer.singleShot(0, _attach)
+
+        path = ""
+        try:
+            if dlg.exec() == QFileDialog.DialogCode.Accepted:
+                files = dlg.selectedFiles()
+                path = files[0] if files else ""
+        finally:
+            if timer is not None:
+                timer.stop()
+            if user32 is not None:
+                for hwnd in disabled:
+                    try:
+                        if user32.IsWindow(ctypes.c_void_p(hwnd)):
+                            user32.EnableWindow(ctypes.c_void_p(hwnd), True)
+                    except Exception:
+                        pass
+                if owner:
+                    try:
+                        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+                        user32.SetForegroundWindow.restype = ctypes.c_int
+                        user32.SetForegroundWindow(ctypes.c_void_p(owner))
+                    except Exception:
+                        pass
+            try:
+                dlg.deleteLater()
+            except Exception:
+                pass
+        return path
 
     def handle_ipc(self, method, params):
         if method == "ping":

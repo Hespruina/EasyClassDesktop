@@ -1212,6 +1212,19 @@ class WebviewService:
             with self._lock:
                 self.max_instances = max(0, int(params.get("max_instances") or 0))
             return {"max_instances": self.max_instances}
+        if method == "window.hwnd":
+            tool_id = str(params.get("tool_id") or "")
+            window_id = str(params.get("window_id") or "main")
+            with self._lock:
+                entry = self._windows.get(tool_id, {}).get(window_id)
+            if entry is None:
+                return {"hwnd": 0, "exists": False}
+            try:
+                native = entry.window.native
+                hwnd = int(native.Handle.ToInt64()) if native is not None else 0
+            except Exception:
+                hwnd = 0
+            return {"hwnd": hwnd, "exists": bool(hwnd)}
         if method == "window.focus_tool":
             tool_id = str(params.get("tool_id") or "")
             window_id = str(params.get("window_id") or "main")
